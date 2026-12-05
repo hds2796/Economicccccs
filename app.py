@@ -418,7 +418,7 @@ def get_ai_sector_classification(ticker, stock_name):
 # =======================================================
 def run_monte_carlo_simulation(current_price, expected_annual_return, daily_volatility, days=60, simulations=5000):
     if current_price <= 0:
-        return {"P5": 0.0, "P50": 0.0, "P95": 0.0, "mean": 0.0}
+        return {"P5": 0.0, "P50": 0.0, "P75": 0.0, "P95": 0.0, "mean": 0.0}
 
     mu_annual = 0.45 * np.tanh(expected_annual_return / 0.45)
     mu_daily = mu_annual / 252.0
@@ -438,6 +438,7 @@ def run_monte_carlo_simulation(current_price, expected_annual_return, daily_vola
     return {
         "P5": float(np.percentile(final_prices, 5)),
         "P50": float(np.percentile(final_prices, 50)),
+        "P75": float(np.percentile(final_prices, 75)),
         "P95": float(np.percentile(final_prices, 95)),
         "mean": float(np.mean(final_prices))
     }
