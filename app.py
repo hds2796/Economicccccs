@@ -25,10 +25,10 @@ import streamlit.components.v1 as components
 # =======================================================
 # 설정, 모델 및 타임존
 # =======================================================
-MODEL_NAME = "gemini-4-neon"             # Tab 2, 4, 5 정밀 퀀트·리포트 분석
-FAST_MODEL_NAME = "gemini-4-hydrogen"    # Tab 1, 3 실시간 브리핑·섹터 분석
+MODEL_NAME = "gemini-4-neon"              # Tab 2, 4, 5 정밀 퀀트·리포트 분석
+FAST_MODEL_NAME = "gemini-4-hydrogen"     # Tab 1, 3 실시간 브리핑·섹터 분석
 LITE_MODEL_NAME = "gemini-3.5-flash-lite" # 중간 뉴스/공시 요약 및 JSON 추출
-FALLBACK_MODEL_NAME = "gemini-3.8-flash" # 장애 우회 폴백 모델
+FALLBACK_MODEL_NAME = "gemini-3.8-flash"  # 장애 우회 폴백 모델
 PER_CAP_CEILING = 60.0
 CONSENSUS_CAVEAT_RULE = (
     "[컨센서스 신뢰도 명시 의무] 팩트 로그의 컨센서스 판정 문구에 '표본 부족'이라는 단어가 있다면, "
@@ -47,6 +47,20 @@ def parse_horizon_label(horizon_text):
     if "장기" in (horizon_text or ""):
         return "장기"
     return "중기"
+
+def extract_stock_names_from_json(raw_text):
+    """응답 문자열에서 [⚠️ 우회 안내] 등을 무시하고 유효한 JSON 문자열 배열만 추출"""
+    if not raw_text:
+        return []
+    cleaned = re.sub(r'```(?:json)?', '', raw_text).replace('```', '')
+    for match in re.finditer(r'\[.*?\]', cleaned, re.DOTALL):
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed) and len(parsed) > 0:
+                return [re.sub(r'\(.*?\)', '', x).strip() for x in parsed if x.strip()]
+        except Exception:
+            continue
+    return []
 
 db_backup_lock = threading.Lock()
 db_schema_lock = threading.Lock()
@@ -220,28 +234,30 @@ def backup_db_to_drive():
             drive_service = get_drive_service_for_file()
             folder_id = st.secrets.get("GOOGLE_BACKUP_FOLDER_ID", "").strip()
             if not folder_id:
-                return False
+                return False, "GOOGLE_BACKUP_FOLDER_ID 시크릿이 비어 있습니다."
             query = f"'{folder_id}' in parents and name = 'market_analysis.db' and trashed = false"
             results = drive_service.files().list(q=query, fields="files(id)").execute()
             files = results.get('files', [])
             if files:
                 media = MediaFileUpload('market_analysis.db', mimetype='application/octet-stream', resumable=True)
                 drive_service.files().update(fileId=files[0]['id'], media_body=media).execute()
-                return True
-            return False
-        except Exception:
-            return False
+                return True, "완료"
+            return False, "드라이브 백업 폴더에 기존 market_analysis.db 파일이 없습니다."
+        except Exception as e:
+            return False, str(e)
 
 def restore_db_from_drive():
     with db_backup_lock:
         try:
             drive_service = get_drive_service_for_file()
             folder_id = st.secrets.get("GOOGLE_BACKUP_FOLDER_ID", "").strip()
+            if not folder_id:
+                return False, "GOOGLE_BACKUP_FOLDER_ID 시크릿이 비어 있습니다."
             query = f"'{folder_id}' in parents and name = 'market_analysis.db' and trashed = false"
             results = drive_service.files().list(q=query, fields="files(id)").execute()
             files = results.get('files', [])
             if not files:
-                return False
+                return False, "드라이브 백업 폴더에서 market_analysis.db를 찾을 수 없습니다."
             request = drive_service.files().get_media(fileId=files[0]['id'])
             fh = io.BytesIO()
             downloader = MediaIoBaseDownload(fh, request)
@@ -251,9 +267,9 @@ def restore_db_from_drive():
             conn.close()
             with open('market_analysis.db', 'wb') as f:
                 f.write(fh.getvalue())
-            return True
-        except Exception:
-            return False
+            return True, "완료"
+        except Exception as e:
+            return False, str(e)
 
 # =======================================================
 # 사이드바 제어
@@ -278,15 +294,21 @@ with st.sidebar:
     st.subheader("💾 데이터베이스 관리")
     if st.button("☁️ 구글 드라이브 백업", use_container_width=True):
         with st.spinner("클라우드 백업 중..."):
-            if backup_db_to_drive():
+            ok, msg = backup_db_to_drive()
+            if ok:
                 st.success("✅ DB 백업 완료")
+            else:
+                st.error(f"❌ 백업 실패: {msg}")
 
     if st.button("🔄 드라이브에서 복구", use_container_width=True):
         with st.spinner("데이터 복구 중..."):
-            if restore_db_from_drive():
+            ok, msg = restore_db_from_drive()
+            if ok:
                 init_db.clear()
                 st.success("✅ 복구 완료! 새로고침 진행합니다.")
                 st.rerun()
+            else:
+                st.error(f"❌ 복구 실패: {msg}")
 
 # =======================================================
 # AI 통신 및 파싱
@@ -301,12 +323,12 @@ def call_gemini_lite_summary(prompt):
     try:
         client = genai.Client(api_key=GEMINI_API_KEY)
         return client.models.generate_content(model=LITE_MODEL_NAME, contents=prompt).text
-    except Exception as e:
+    except Exception as e1:
         try:
             client = genai.Client(api_key=GEMINI_API_KEY)
             return client.models.generate_content(model=FALLBACK_MODEL_NAME, contents=prompt).text
-        except Exception:
-            return f"요약 실패: {e}"
+        except Exception as e2:
+            return f"요약 실패 (1차 {LITE_MODEL_NAME}: {e1} | 2차 {FALLBACK_MODEL_NAME}: {e2})"
     finally:
         _gemini_semaphore.release()
 
@@ -323,7 +345,7 @@ def call_gemini_with_fallback(prompt, model=MODEL_NAME):
             fallback_res = client.models.generate_content(model=FALLBACK_MODEL_NAME, contents=prompt).text
             return f"[⚠️ 우회 안내] {model} 에러(원인: {str(e1)})로 인해 {FALLBACK_MODEL_NAME} 모델로 대체함:\n\n{fallback_res}"
         except Exception as e2:
-            return f"최종 실패. 1차에러: {e1} | 2차에러: {e2}"
+            return f"최종 실패. 1차에러({model}): {e1} | 2차에러({FALLBACK_MODEL_NAME}): {e2}"
     finally:
         _gemini_semaphore.release()
 
@@ -347,7 +369,7 @@ def call_gemini_stream_with_fallback(prompt, model=MODEL_NAME):
                     if chunk.text:
                         yield chunk.text
             except Exception as e2:
-                yield f"\n\n❌ [최종 호출 실패] 원인: {str(e2)}"
+                yield f"\n\n❌ [최종 호출 실패] 1차({model}): {str(e1)} | 2차({FALLBACK_MODEL_NAME}): {str(e2)}"
     finally:
         _gemini_semaphore.release()
 
@@ -420,7 +442,6 @@ def evaluate_trade_outcome(code, start_date_str, tp, sl):
                 min_l = low
 
             if outcome == "OPEN":
-                # 보수적 기준: 같은 날 둘 다 터치하면 손절(STOP) 우선
                 if sl > 0 and low <= sl:
                     outcome = "STOP"
                 elif tp > 0 and high >= tp:
@@ -1396,6 +1417,91 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
         "status": "PASSED"
     }
 
+def run_single_portfolio_diagnosis(p_row, eval_horizon, user_k, price_map_watch, analyst_universe, my_stock_news_pool):
+    p_id, name, is_owned, avg_price, quantity, _, _, _, _, _, _, _, _, _, _, ticker, _, _, _ = p_row
+    code = re.sub(r'[^\d]', '', ticker or "")
+    if len(code) != 6:
+        return p_id, name, False, f"유효하지 않은 종목코드 ('{ticker}')"
+
+    current = price_map_watch.get(code, {}).get("current", 0.0)
+
+    try:
+        data_dict = process_single_ticker(code, eval_horizon, user_k, False, analyst_universe)
+    except Exception as e:
+        return p_id, name, False, f"퀀트 연산 예외: {e}"
+
+    if not data_dict:
+        return p_id, name, False, "네이버 금융/차트 데이터 수집 실패"
+
+    if current <= 0:
+        current = data_dict.get("current_price", 0.0)
+
+    extra_ctx = f"\n현재가: {current:,.0f}\n"
+    if is_owned and avg_price > 0 and current > 0:
+        extra_ctx += f"[내 계좌 정보] 평단가: {avg_price:,.0f} | 현재 수익률: {((current - avg_price) / avg_price * 100):+.1f}%\n"
+
+    target_news = my_stock_news_pool.get(name, [])
+    if target_news:
+        extra_ctx += f"\n[{name} 최근 핵심 뉴스 요약 및 모멘텀 소스]\n"
+        extra_ctx += "\n".join([f"- 제목: {n['title']}\n  내용: {n.get('summary', '')}" for n in target_news[:5]])
+        extra_ctx += "\n"
+
+    if "단기" in eval_horizon:
+        persona_t5 = "단기 스윙 트레이더"
+        t5_strategy = "▶ [단기 전략]: 파이썬 로그의 몬테카를로 확률 밴드, 20일 수급 및 차트 흐름 위주로 매수/손절을 판단하십시오."
+    elif "중기" in eval_horizon:
+        persona_t5 = "가치/성장 투자 애널리스트"
+        t5_strategy = "▶ [중기 전략]: 실적 증감 추세, 선행 이익 가이드라인, 몬테카를로 P50 적정가 및 4분면 매핑 진단에 집중하십시오."
+    else:
+        persona_t5 = "장기 구조적 매크로 전략가"
+        t5_strategy = "▶ [장기 전략]: 본질적 잔여이익 펀더멘털과 장기 ROE(E)에 집중하십시오."
+
+    prompt = (
+        f"[{name} 진단]\n[팩트 데이터 로그]\n{data_dict['tech_data_str']}\n{extra_ctx}\n\n"
+        f"당신은 리스크와 기회를 종합적으로 분석하는 {persona_t5}입니다. 투자 타임라인은 {eval_horizon}입니다.\n\n"
+        f"=== ⚠️ AI 분석 지침 ===\n"
+        f"1. 결론을 맨 앞에 배치하는 구조(BLUF)를 준수하십시오.\n"
+        f"2. {t5_strategy}\n"
+        f"3. 계좌 수익률과 주가의 위치를 참고하여 추가매수/유지/비중축소/손절 여부를 권고하십시오.\n"
+        f"4. 파이썬 로그에 찍힌 몬테카를로 확률 밴드(P5, P50, P95) 및 3x3 시그널 해설을 포함하여 직관적으로 이해할 수 있게 작성하십시오.\n"
+        f"5. [자기 검증 - 치명적 리스크] 스스로 도출한 결론이 틀릴 가능성 3가지를 서술하십시오.\n\n"
+        f"6. {CONSENSUS_CAVEAT_RULE}\n\n"
+        f"=== 리포트 작성 포맷 ===\n"
+        f"**🎯 투자의견: [매수 / 유지 / 비중축소 / 손절]**\n"
+        f"- **현재가:** 000원\n"
+        f"- **목표가:** [{eval_horizon} 목표가 00원]\n"
+        f"- **시스템 손절가:** [{eval_horizon} 손절가 00원]\n"
+        f"- **💡 4분면 및 3x3 진단:** [국면 기입] (파이썬 로그 해설)\n"
+        f"- **한 줄 요약:** (가장 핵심이 되는 판단 근거 1줄)\n\n"
+        f"---\n"
+        f"**📖 핵심 투자 스토리 (Investment Story)**\n\n"
+        f"**📊 {eval_horizon} 맞춤형 팩트 분석 (몬테카를로 확률 밴드 포함)**\n\n"
+        f"**🛑 AI 자기검증: 이 분석이 틀릴 가능성 3가지 (Bear 고증)**\n\n"
+        f"**🏢 [참고] 주요 증권사 목표가 변동 내역**\n"
+        f"(로그에 제공된 증권사 변동 내역을 목록화하여 기재)\n"
+    )
+
+    report = call_gemini_with_fallback(prompt, model=MODEL_NAME)
+    if report.startswith("최종 실패") or report.startswith("API 호출 대기 시간 초과"):
+        return p_id, name, False, report
+
+    with db_write_lock:
+        c.execute(
+            "UPDATE portfolio SET report_text=?, tp_s=?, tp_m=?, tp_l=?, bp=?, sl_s=?, sl_m=?, sl_l=?, model_used=?, report_time=?, risk_flags=?, system_confidence=?, reasons_str=? WHERE id=?",
+            (
+                report,
+                data_dict['tp_s'], data_dict['tp_m'], data_dict['tp_l'],
+                current,
+                data_dict['sl_s'], data_dict['sl_m'], data_dict['sl_l'],
+                MODEL_NAME, now_kst().strftime("%Y-%m-%d %H:%M"),
+                data_dict.get('risk_flags', -1), data_dict.get('system_confidence', 0), data_dict.get('reasons_str', ''),
+                p_id
+            )
+        )
+        conn.commit()
+
+    return p_id, name, True, "완료"
+
 # =======================================================
 # 상태 변수 선언 및 상단 레이아웃 제어
 # =======================================================
@@ -1816,22 +1922,30 @@ with tab4:
                 prompt = f"투자 [{investment_horizon}] 모멘텀 수혜 예상 종목 15개의 '종목명'만 JSON 배열로 출력하라.\n\n{momentum_context}\n\n※ 특정 기업 하드코딩 없이 상장된 우량주 중심 [\"기업A\", \"기업B\"] 형태의 순수 JSON만 반환하시오."
                 res = call_gemini_with_fallback(prompt, model=LITE_MODEL_NAME)
 
+                names = extract_stock_names_from_json(res)
                 selected_tickers = []
-                try:
-                    match = re.search(r'\[(.*?)\]', res, re.DOTALL)
-                    if match:
-                        names = json.loads(f"[{match.group(1)}]")
-                        for name in names:
-                            code, _ = search_stock_code(name.strip())
-                            if code and code not in selected_tickers:
-                                selected_tickers.append(code)
-                            if len(selected_tickers) >= 10:
-                                break
-                except Exception:
-                    pass
+                failed_lookups = []
+
+                for name in names:
+                    code, _ = search_stock_code(name)
+                    if code and code not in selected_tickers:
+                        selected_tickers.append(code)
+                    elif not code:
+                        failed_lookups.append(name)
+                    if len(selected_tickers) >= 10:
+                        break
 
             if not selected_tickers:
-                st.error("⚠️ 후보 종목 매핑 오류. 잠시 후 시도해주세요.")
+                if not names:
+                    reason_summary = "AI 응답에서 JSON 종목명 배열을 추출하지 못했습니다. (API 호출 실패 또는 포맷 오류)"
+                else:
+                    reason_summary = f"종목명 {len(names)}개는 추출했으나 네이버 자동완성 코드 매핑에 모두 실패했습니다."
+                st.error(f"⚠️ 후보 종목 매핑 오류: {reason_summary}")
+                with st.expander("🔍 오류 상세 원인 확인", expanded=True):
+                    st.markdown("**1. AI 원본 응답 (`res`)**")
+                    st.code(res or "(빈 응답)")
+                    st.markdown(f"**2. JSON 파싱된 종목명 ({len(names)}개):** `{names}`")
+                    st.markdown(f"**3. 네이버 종목코드 조회 실패 목록:** `{failed_lookups}`")
                 st.stop()
 
             passed_results = []
@@ -1863,18 +1977,12 @@ with tab4:
                     extra_res = call_gemini_with_fallback(extra_prompt, model=LITE_MODEL_NAME)
 
                     extra_tickers = []
-                    try:
-                        ex_match = re.search(r'\[(.*?)\]', extra_res, re.DOTALL)
-                        if ex_match:
-                            names = json.loads(f"[{ex_match.group(1)}]")
-                            for name in names:
-                                code, _ = search_stock_code(name.strip())
-                                if code and code not in tried_tickers and code not in extra_tickers:
-                                    extra_tickers.append(code)
-                                if len(extra_tickers) >= deficit:
-                                    break
-                    except Exception:
-                        pass
+                    for name in extract_stock_names_from_json(extra_res):
+                        code, _ = search_stock_code(name)
+                        if code and code not in tried_tickers and code not in extra_tickers:
+                            extra_tickers.append(code)
+                        if len(extra_tickers) >= deficit:
+                            break
 
                     if not extra_tickers:
                         break
@@ -1897,7 +2005,7 @@ with tab4:
             st.session_state.rec_horizon = parse_horizon_label(investment_horizon)
 
             if len(passed_results) == 0:
-                st.warning("⚠️ 퀀트 가치평가 및 Tier 3 하드 필터를 통과한 종목이 없습니다.")
+                st.warning(f"⚠️ 후보 {len(tried_tickers)}개 중 퀀트 가치평가 및 Tier 3 하드 필터를 통과한 종목이 없습니다. (Hard Kill 탈락: {len(killed_logs)}건)")
                 st.session_state.today_recommendation = ""
             else:
                 tech_data_str_all = "".join([r['tech_data_str'] for r in passed_results])
@@ -2068,8 +2176,11 @@ with tab5:
 
     if portfolios:
         st.divider()
-        col_bulk, _ = st.columns([2, 8])
-        with col_bulk:
+        price_map_watch = fetch_current_prices([p[15] for p in portfolios if p[15]])
+        my_stock_news_pool = cached_data.get("my_stock_news", {})
+
+        col_bulk_del, col_bulk_run, _ = st.columns([2, 2.5, 5.5])
+        with col_bulk_del:
             if st.button("🗑️ 선택 항목 삭제", key="bulk_del_t5", use_container_width=True):
                 if to_del := [p[0] for p in portfolios if st.session_state.get(f"chk_t5_{p[0]}", False)]:
                     with db_write_lock:
@@ -2077,8 +2188,44 @@ with tab5:
                         conn.commit()
                     st.rerun()
 
-        price_map_watch = fetch_current_prices([p[15] for p in portfolios if p[15]])
-        my_stock_news_pool = cached_data.get("my_stock_news", {})
+        with col_bulk_run:
+            run_all_btn = st.button(f"🚀 전체 종목 일괄 진단 ({len(portfolios)}개)", key="bulk_run_t5", type="primary", use_container_width=True)
+
+        if run_all_btn:
+            progress_bar = st.progress(0, text=f"전체 {len(portfolios)}개 종목 일괄 진단 시작...")
+            done_count = 0
+            failed_details = []
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=GEMINI_CONCURRENCY_LIMIT) as executor:
+                future_to_name = {
+                    executor.submit(
+                        run_single_portfolio_diagnosis,
+                        p_row, eval_horizon, k_factor, price_map_watch, analyst_universe, my_stock_news_pool
+                    ): p_row[1]
+                    for p_row in portfolios
+                }
+                for future in concurrent.futures.as_completed(future_to_name):
+                    done_count += 1
+                    s_name_fallback = future_to_name[future]
+                    try:
+                        _, s_name, ok, err_msg = future.result()
+                        if not ok:
+                            failed_details.append(f"{s_name}: {err_msg}")
+                    except Exception as e:
+                        failed_details.append(f"{s_name_fallback}: 예외 발생 ({e})")
+                    progress_bar.progress(done_count / len(portfolios), text=f"진단 진행 중... ({done_count}/{len(portfolios)} 완료)")
+
+            progress_bar.empty()
+            st.session_state["t5_bulk_errors"] = failed_details
+            st.rerun()
+
+        if st.session_state.get("t5_bulk_errors"):
+            st.warning("⚠️ 일부 종목 일괄 진단 실패:")
+            for err in st.session_state["t5_bulk_errors"]:
+                st.caption(f"- {err}")
+            if st.button("오류 메시지 닫기", key="clear_t5_errs"):
+                st.session_state["t5_bulk_errors"] = []
+                st.rerun()
 
         for p in portfolios:
             p_id, name, is_owned, avg_price, quantity, report_text, tp_s, tp_m, tp_l, bp, sl_s, sl_m, sl_l, model_used, report_time, ticker, p_risk_flags, p_sys_conf, p_reasons = p
@@ -2124,68 +2271,13 @@ with tab5:
             with col_btn:
                 if st.button("진단 실행", key=f"run_{p_id}", use_container_width=True):
                     with st.spinner("파이썬 퀀트 및 몬테카를로 시뮬레이션 연산 중..."):
-                        data_dict = process_single_ticker(ticker, eval_horizon, k_factor, False, analyst_universe)
-                        if not data_dict:
-                            st.error("데이터 수집 실패")
-                            continue
-
-                        extra_ctx = f"\n현재가: {current:,.0f}\n"
-                        if is_owned and avg_price > 0:
-                            extra_ctx += f"[내 계좌 정보] 평단가: {avg_price:,.0f} | 현재 수익률: {((current - avg_price) / avg_price * 100):+.1f}%\n"
-
-                        target_news = my_stock_news_pool.get(name, [])
-                        if target_news:
-                            extra_ctx += f"\n[{name} 최근 핵심 뉴스 요약 및 모멘텀 소스]\n"
-                            extra_ctx += "\n".join([f"- 제목: {n['title']}\n  내용: {n.get('summary', '')}" for n in target_news[:5]])
-                            extra_ctx += "\n"
-
-                        if "단기" in eval_horizon:
-                            persona_t5 = "단기 스윙 트레이더"
-                            t5_strategy = "▶ [단기 전략]: 파이썬 로그의 몬테카를로 확률 밴드, 20일 수급 및 차트 흐름 위주로 매수/손절을 판단하십시오."
-                        elif "중기" in eval_horizon:
-                            persona_t5 = "가치/성장 투자 애널리스트"
-                            t5_strategy = "▶ [중기 전략]: 실적 증감 추세, 선행 이익 가이드라인, 몬테카를로 P50 적정가 및 4분면 매핑 진단에 집중하십시오."
-                        else:
-                            persona_t5 = "장기 구조적 매크로 전략가"
-                            t5_strategy = "▶ [장기 전략]: 본질적 잔여이익 펀더멘털과 장기 ROE(E)에 집중하십시오."
-
-                        prompt = (
-                            f"[{name} 진단]\n[팩트 데이터 로그]\n{data_dict['tech_data_str']}\n{extra_ctx}\n\n"
-                            f"당신은 리스크와 기회를 종합적으로 분석하는 {persona_t5}입니다. 투자 타임라인은 {eval_horizon}입니다.\n\n"
-                            f"=== ⚠️ AI 분석 지침 ===\n"
-                            f"1. 결론을 맨 앞에 배치하는 구조(BLUF)를 준수하십시오.\n"
-                            f"2. {t5_strategy}\n"
-                            f"3. 계좌 수익률과 주가의 위치를 참고하여 추가매수/유지/비중축소/손절 여부를 권고하십시오.\n"
-                            f"4. 파이썬 로그에 찍힌 몬테카를로 확률 밴드(P5, P50, P95) 및 3x3 시그널 해설을 포함하여 직관적으로 이해할 수 있게 작성하십시오.\n"
-                            f"5. [자기 검증 - 치명적 리스크] 스스로 도출한 결론이 틀릴 가능성 3가지를 서술하십시오.\n\n"
-                            f"6. {CONSENSUS_CAVEAT_RULE}\n\n"
-                            f"=== 리포트 작성 포맷 ===\n"
-                            f"**🎯 투자의견: [매수 / 유지 / 비중축소 / 손절]**\n"
-                            f"- **현재가:** 000원\n"
-                            f"- **목표가:** [{eval_horizon} 목표가 00원]\n"
-                            f"- **시스템 손절가:** [{eval_horizon} 손절가 00원]\n"
-                            f"- **💡 4분면 및 3x3 진단:** [국면 기입] (파이썬 로그 해설)\n"
-                            f"- **한 줄 요약:** (가장 핵심이 되는 판단 근거 1줄)\n\n"
-                            f"---\n"
-                            f"**📖 핵심 투자 스토리 (Investment Story)**\n\n"
-                            f"**📊 {eval_horizon} 맞춤형 팩트 분석 (몬테카를로 확률 밴드 포함)**\n\n"
-                            f"**🛑 AI 자기검증: 이 분석이 틀릴 가능성 3가지 (Bear 고증)**\n\n"
-                            f"**🏢 [참고] 주요 증권사 목표가 변동 내역**\n"
-                            f"(로그에 제공된 증권사 변동 내역을 목록화하여 기재)\n"
+                        _, _, ok, msg = run_single_portfolio_diagnosis(
+                            p, eval_horizon, k_factor, price_map_watch, analyst_universe, my_stock_news_pool
                         )
-
-                        report = call_gemini_with_fallback(prompt, model=MODEL_NAME)
-
-                        n_tp_s, n_tp_m, n_tp_l = data_dict['tp_s'], data_dict['tp_m'], data_dict['tp_l']
-                        n_sl_s, n_sl_m, n_sl_l = data_dict['sl_s'], data_dict['sl_m'], data_dict['sl_l']
-
-                        with db_write_lock:
-                            c.execute(
-                                "UPDATE portfolio SET report_text=?, tp_s=?, tp_m=?, tp_l=?, bp=?, sl_s=?, sl_m=?, sl_l=?, model_used=?, report_time=?, risk_flags=?, system_confidence=?, reasons_str=? WHERE id=?",
-                                (report, n_tp_s, n_tp_m, n_tp_l, current, n_sl_s, n_sl_m, n_sl_l, MODEL_NAME, now_kst().strftime("%Y-%m-%d %H:%M"), data_dict.get('risk_flags', -1), data_dict.get('system_confidence', 0), data_dict.get('reasons_str', ''), p_id)
-                            )
-                            conn.commit()
-                        st.rerun()
+                        if not ok:
+                            st.error(f"❌ 진단 실패: {msg}")
+                        else:
+                            st.rerun()
 
             with col_del:
                 if st.button("개별 삭제", key=f"del_t5_{p_id}", use_container_width=True):
