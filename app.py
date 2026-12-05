@@ -611,7 +611,7 @@ def get_advanced_fundamental_data(code):
     data = {
         "per": "-", "pbr": "-", "eps": None, "bps": None, "industry_per": "-", "industry_name": "분류 안됨",
         "quarter_trend": "정보 없음", "supply_demand": "수급 정보 없음",
-        "sales_history": [], "op_history": [], "eps_history": [], "roe_history": [], "annual_eps_history": [],
+        "sales_history": [], "op_history": [], "eps_history": [], "roe_history": [], "annual_eps_history": [], "annual_pbr_history": [],
         "forward_eps_e": None, "forward_roe_e": None, "consensus_source": "Past Actual (A)"
     }
     ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
@@ -731,6 +731,8 @@ def get_advanced_fundamental_data(code):
                         data["consensus_source"] = "Forward Estimate (Annual E)"
                 elif "BPS" in r_title and act and data["bps"] is None:
                     data["bps"] = act[-1]
+                elif "PBR" in r_title and act:
+                    data["annual_pbr_history"] = [v for v in act[-4:] if v > 0]
                 elif "ROE" in r_title:
                     if not data["roe_history"] and act:
                         data["roe_history"] = act[-3:]
