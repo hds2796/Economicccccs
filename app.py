@@ -30,6 +30,7 @@ FAST_MODEL_NAME = "gemini-4-hydrogen"     # Tab 1, 3 실시간 브리핑·섹터
 LITE_MODEL_NAME = "gemini-3.5-flash-lite" # 중간 뉴스/공시 요약 및 JSON 추출
 FALLBACK_MODEL_NAME = "gemini-3.8-flash"  # 장애 우회 폴백 모델
 PER_CAP_CEILING = 60.0
+NO_IND_PER_CAP = 18.0  # 업종 PER 누락 시 보수적 상한 캡
 CONSENSUS_CAVEAT_RULE = (
     "[컨센서스 신뢰도 명시 의무] 팩트 로그의 컨센서스 판정 문구에 '표본 부족'이라는 단어가 있다면, "
     "이는 애널리스트 표본이 5건 미만이라는 뜻입니다. 이 경우 절대로 '확고한 컨센서스', '시장의 합의' 같은 "
@@ -130,6 +131,7 @@ def init_db():
         cursor.execute('''CREATE TABLE IF NOT EXISTS dart_corp_codes (corp_code TEXT, corp_name TEXT, stock_code TEXT PRIMARY KEY)''')
         cursor.execute('''CREATE TABLE IF NOT EXISTS user_settings (user_id TEXT PRIMARY KEY, k_factor REAL)''')
         cursor.execute('''CREATE TABLE IF NOT EXISTS holding_companies (stock_code TEXT PRIMARY KEY, corp_name TEXT, is_financial INTEGER DEFAULT 0)''')
+        cursor.execute('''CREATE TABLE IF NOT EXISTS stock_sector_cache (ticker TEXT PRIMARY KEY, industry_name TEXT, is_cyclical INTEGER)''')
 
         cursor.execute("SELECT count(*) FROM holding_companies")
         if cursor.fetchone()[0] == 0:
@@ -381,7 +383,36 @@ def call_gemini_stream_with_fallback(prompt, model=MODEL_NAME):
                 yield f"\n\n❌ [최종 호출 실패] 1차({model}): {str(e1)} | 2차({FALLBACK_MODEL_NAME}): {str(e2)}"
     finally:
         _gemini_semaphore.release()
+def get_ai_sector_classification(ticker, stock_name):
+    """업종 미분류 시 AI(Lite) 1회 분류 후 SQLite 캐싱"""
+    local_conn = sqlite3.connect('market_analysis.db', check_same_thread=False)
+    local_c = local_conn.cursor()
+    local_c.execute("CREATE TABLE IF NOT EXISTS stock_sector_cache (ticker TEXT PRIMARY KEY, industry_name TEXT, is_cyclical INTEGER)")
+    local_c.execute("SELECT industry_name, is_cyclical FROM stock_sector_cache WHERE ticker = ?", (ticker,))
+    if row := local_c.fetchone():
+        local_conn.close()
+        return row[0], bool(row[1])
 
+    prompt = (
+        f"한국 상장사 '{stock_name}({ticker})'의 주요 업종명과 경기민감주(시클리컬) 여부를 판단하라.\n"
+        f"반드시 아래 JSON 형식으로만 출력하라: {{\"industry_name\": \"업종명\", \"is_cyclical\": true/false}}"
+    )
+    res = call_gemini_lite_summary(prompt)
+    industry_name, is_cyclical = "분류 안됨", False
+    try:
+        match = re.search(r'\{.*?\}', res, re.DOTALL)
+        if match:
+            parsed = json.loads(match.group(0))
+            industry_name = str(parsed.get("industry_name", "분류 안됨")).strip()
+            is_cyclical = bool(parsed.get("is_cyclical", False))
+            with db_write_lock:
+                local_c.execute("INSERT OR REPLACE INTO stock_sector_cache VALUES (?, ?, ?)", (ticker, industry_name, int(is_cyclical)))
+                local_conn.commit()
+    except Exception:
+        pass
+    local_conn.close()
+    return industry_name, is_cyclical
+        
 # =======================================================
 # 몬테카를로 시뮬레이션 (Monte Carlo Simulation, GBM)
 # =======================================================
@@ -1016,14 +1047,19 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
     op_history = fund.get('op_history', [])
     eps_history = fund.get('eps_history', [])
 
-    # 1. 표준 업종/섹터 기반 시클리컬 자동 판별
-    industry_name = fund.get('industry_name', '')
-    cyclical_sectors = ['석유와가스', '정유', '화학', '에너지장비', '철강', '비철금속', '조선', '기계', '건설', '해운', '반도체', '자동차', '디스플레이', '전기제품', '전자장비']
+    # 1. 업종 분류 및 시클리컬 판별 (업종 누락 시 AI 1회 분류 + DB 캐시)
+    industry_name = fund.get('industry_name', '분류 안됨')
+    ai_cyclical = False
+    if industry_name == "분류 안됨":
+        ai_ind, ai_cyclical = get_ai_sector_classification(ticker, name)
+        if ai_ind != "분류 안됨":
+            industry_name = f"{ai_ind} (AI 분류)"
+
+    cyclical_sectors = ['석유와가스', '정유', '화학', '에너지장비', '철강', '비철금속', '조선', '기계', '건설', '해운', '반도체', '자동차', '디스플레이', '전기제품', '전자장비', '배터리', '2차전지']
     cyclical_keywords = ['화학', '정유', '에너지', '석유', '가스', '철강', '제철', '금속', '조선', '기계', '건설', '해운', '해상', '반도체', '자동차', '디스플레이', '전지', '배터리']
-    is_cyclical = any(kw in name for kw in cyclical_keywords) or any(kw in industry_name for kw in cyclical_sectors)
+    is_cyclical = ai_cyclical or any(kw in name for kw in cyclical_keywords) or any(kw in industry_name for kw in cyclical_sectors)
 
     normalized_eps_applied = False
-    median_eps = None
     normalization_skipped_warning = ""
     blend_log_str = ""
 
@@ -1046,19 +1082,16 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
                 expected_roe = (0.5 * backward_roe) + (0.5 * forward_roe)
                 blend_log_str = f"(과거 중앙값 ROE {backward_roe*100:.1f}% + 선행 컨센서스 ROE {forward_roe*100:.1f}% ➡️ 최종 {expected_roe*100:.1f}%)"
         else:
-            normalization_skipped_warning = "⚠️ [시클리컬 정규화 실패] 과거 연간 EPS 데이터가 3년 미만이라 정상화(Normalization) 과정이 스킵되었습니다. 최근 실적의 사이클 정점/저점 편향이 목표가에 그대로 노출될 위험이 있습니다. "
+            normalization_skipped_warning = "⚠️ [시클리컬 정규화 실패] 과거 연간 EPS 데이터가 3년 미만이라 정상화(Normalization) 과정이 스킵되었습니다. "
 
     try:
         float_ind_per = float(fund['industry_per'].replace(',', '')) if fund['industry_per'] != '-' else 0.0
     except Exception:
         float_ind_per = 0.0
 
-    if bps_val is not None and bps_val > 0 and current_price > 0:
-        fund['pbr'] = f"{current_price / bps_val:.2f}"
-    else:
-        fund['pbr'] = "-"
+    fund['pbr'] = f"{current_price / bps_val:.2f}" if (bps_val and bps_val > 0 and current_price > 0) else "-"
 
-    # 2. 성장률 연속적 감쇠
+    # 2. 성장률 연속적 감쇠 (적자→흑자 전환 기저효과 차단)
     op_growth = 0.0
     if len(op_history) >= 2 and op_history[-2] != 0:
         op_growth = (op_history[-1] - op_history[-2]) / abs(op_history[-2])
@@ -1066,10 +1099,12 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
         op_growth = 2.0
 
     eps_growth = 0.0
+    is_turnaround_base_effect = False
     if len(eps_history) >= 2 and eps_history[0] != 0:
         eps_growth = (eps_history[-1] - eps_history[0]) / abs(eps_history[0])
         if eps_history[0] < 0 and eps_history[-1] > 0:
-            eps_growth = min(eps_growth, 2.0)
+            is_turnaround_base_effect = True
+            eps_growth = min(eps_growth, 0.30)
         else:
             eps_growth = min(max(eps_growth, -0.5), 2.0)
 
@@ -1080,42 +1115,39 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
     eps_growth = (original_growth * (1.0 - weight_surge)) + (squashed_eps_growth * weight_surge)
 
     if weight_surge > 0.2:
-        surge_warning_text = f"⚠️ [성장률 연속 감쇠] 영업이익 이례적 급증({op_growth*100:.0f}%) 국면. 구조적 개선과 피크아웃 리스크를 연속 곡선으로 절충하여, 반영 성장률을 {original_growth*100:.0f}%에서 {eps_growth*100:.1f}%로 부드럽게 감쇠(Damping)시켰습니다. "
+        surge_warning_text = f"⚠️ [성장률 연속 감쇠] 영업이익 급증({op_growth*100:.0f}%) 국면으로 반영 성장률을 {original_growth*100:.0f}%에서 {eps_growth*100:.1f}%로 감쇠했습니다. "
 
     rf = get_risk_free_rate()
     risk_premium = 0.02 if (beta > 1.2 or daily_vol_20 > 0.035) else 0.0
     required_return = rf + (beta * 0.06) + risk_premium
 
-    # 3. 몬테카를로 시뮬레이션 확률 밴드 연산 (기간별 변동성 분리 매핑)
+    # 3. 몬테카를로 시뮬레이션 확률 밴드
     expected_annual_return = max(-0.20, min(expected_roe, 0.40))
     mc_res = run_monte_carlo_simulation(current_price, expected_annual_return, daily_vol_60, days=60, simulations=5000)
     mc_res_s = run_monte_carlo_simulation(current_price, expected_annual_return, daily_vol_20, days=20, simulations=5000)
 
-    # 4. 리스크 관리 손절 밴드
+    # 4. 리스크 관리 손절/목표 밴드
     sl_s_base = current_price * (1 - min(user_k * daily_vol_20 * np.sqrt(20), 0.15)) if daily_vol_20 > 0 else current_price * 0.95
     sl_s = min(sl_s_base, mc_res_s["P5"]) if mc_res_s["P5"] > 0 else sl_s_base
     sl_m = current_price * (1 - min(user_k * daily_vol_60 * np.sqrt(60), 0.30)) if daily_vol_60 > 0 else current_price * 0.90
     sl_l = current_price * (1 - min(user_k * daily_vol_250 * np.sqrt(250), 0.50)) if daily_vol_250 > 0 else current_price * 0.80
-    tp_s = current_price * min(1 + user_k * daily_vol_20 * np.sqrt(20), 1.25) if daily_vol_20 > 0 else current_price * 1.05
+    tp_s_raw = current_price * min(1 + 0.8 * user_k * daily_vol_20 * np.sqrt(20), 1.20) if daily_vol_20 > 0 else current_price * 1.05
+    tp_s = min(tp_s_raw, mc_res_s["P75"]) if mc_res_s["P75"] > current_price else tp_s_raw
 
-    # 5. 증권사 컨센서스 연산
-    tp_trend = "유지/신규"
+    # 5. 증권사 컨센서스 연산 (0건일 때 '부재'로 분리)
+    tp_trend = "부재"
     broker_log_str = ""
     avg_curr = 0
     consensus_label = "컨센서스 부재"
 
     if analyst_data:
         reps_for_ticker = sorted([rep for rep in analyst_data.values() if rep.get("ticker") == ticker], key=lambda x: x.get('date', ''), reverse=True)
-
         if reps_for_ticker:
-            valid_curr_tps = []
-            valid_prev_tps = []
+            valid_curr_tps, valid_prev_tps = [], []
             broker_log_str = "▶ [증권사 목표가 변동 요약 (최근 캐시 기반)]\n"
             for r in reps_for_ticker:
-                b_name = r.get('broker', '알수없음')
-                b_date = r.get('date', '')
-                t_hist = r.get('tp_history', [])
-                op_hist = r.get('op_history', [])
+                b_name, b_date = r.get('broker', '알수없음'), r.get('date', '')
+                t_hist, op_hist = r.get('tp_history', []), r.get('op_history', [])
                 op_str = op_hist[-1] if op_hist else r.get('opinion', 'None')
 
                 if len(t_hist) >= 2:
@@ -1136,13 +1168,7 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
                 sample_size = len(valid_curr_tps)
                 avg_curr = sum(valid_curr_tps) / sample_size
                 avg_prev = sum(valid_prev_tps) / len(valid_prev_tps)
-                if avg_curr > avg_prev * 1.005:
-                    tp_trend = "상향"
-                elif avg_curr < avg_prev * 0.995:
-                    tp_trend = "하향"
-                else:
-                    tp_trend = "유지"
-
+                tp_trend = "상향" if avg_curr > avg_prev * 1.005 else "하향" if avg_curr < avg_prev * 0.995 else "유지"
                 consensus_label = "종합 컨센서스" if sample_size >= 5 else f"최근 갱신 리포트 평균(표본 {sample_size}건 부족)"
                 broker_log_str += f"   => 📊 [{consensus_label} 판정] 이전 평균 {avg_prev:,.0f}원 ➡️ 현재 평균 {avg_curr:,.0f}원 ({tp_trend})\n"
 
@@ -1200,17 +1226,14 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
         tp_nav = bps_val * target_pbr
 
         growth_pct_val = max(eps_growth * 100, 5.0)
-        base_cap = max(8.0, min(float_ind_per * 0.8, PER_CAP_CEILING) if float_ind_per > 0 else 8.0)
-        independent_growth_cap = min(growth_pct_val * 1.2, 60.0)
-        dynamic_per_cap = max(base_cap, independent_growth_cap)
-
         if float_ind_per > 0:
+            base_cap = max(8.0, min(float_ind_per * 0.8, PER_CAP_CEILING))
+            dynamic_per_cap = max(base_cap, min(growth_pct_val * 1.2, 40.0))
             eps_multiplier = (1 + np.log1p(eps_growth)) if eps_growth > 0 else (1 + eps_growth)
-            adjusted_ind_per = float_ind_per * eps_multiplier
+            adjusted_ind_per = min(float_ind_per * eps_multiplier, dynamic_per_cap)
         else:
-            adjusted_ind_per = dynamic_per_cap
+            adjusted_ind_per = min(max(8.0, growth_pct_val * 0.8), NO_IND_PER_CAP)
 
-        adjusted_ind_per = min(adjusted_ind_per, dynamic_per_cap)
         tp_per = eps_val * adjusted_ind_per if eps_val > 0 else 0.0
 
         current_roe = eps_val / bps_val
@@ -1220,28 +1243,24 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
 
         if weight_per < 0.05:
             regime = "CYCLICAL_NAV_ANCHOR"
-            fund_type = f"시클리컬 자산가치 앵커링 (적자/저수익 누적으로 PBR {target_pbr:.2f}배 소프트렌딩)"
-            structural_warning = f"⚠️ [자산가치 폴백] 중앙값 수익률(ROE {current_roe*100:.1f}%)이 너무 낮아 수익가치(PER)가 무의미합니다. PBR 목표가({tp_nav:,.0f}원) 비중이 {weight_nav*100:.1f}%로 절대적이며, 자산 손상 리스크가 신뢰도 감점으로 반영됩니다. "
+            fund_type = f"시클리컬 자산가치 앵커링 (PBR {target_pbr:.2f}배)"
+            structural_warning = f"⚠️ [자산가치 폴백] 중앙값 ROE({current_roe*100:.1f}%)가 낮아 PBR 목표가({tp_nav:,.0f}원) 중심으로 평가되었습니다. "
             fallback_penalty_flag = True
         elif weight_nav < 0.05:
             regime = "STANDARD_PER"
             fund_type = "정상화 EPS 상대 가치 (시클리컬 평균 가치 적용)"
-            structural_warning = f"⚠️ [시클리컬 밸류에이션] 경기민감업종 특성을 반영, 최근 4년 중앙값 EPS({eps_val:,.0f}원) 기반 PER 타겟({tp_per:,.0f}원) 비중이 {weight_per*100:.1f}%로 온전히 평가되었습니다. "
+            structural_warning = f"⚠️ [시클리컬 밸류에이션] 최근 4년 중앙값 EPS({eps_val:,.0f}원) 기반 PER 타겟({tp_per:,.0f}원)이 적용되었습니다. "
         else:
             regime = "CYCLICAL_BLEND"
-            fund_type = f"시클리컬 하이브리드 모델 (PBR {weight_nav*100:.0f}% + PER {weight_per*100:.0f}% 블렌딩)"
-            structural_warning = f"⚠️ [시클리컬 완충 연속구간] 수익률(ROE {current_roe*100:.1f}%)이 경계선 구간입니다. 절벽(Cliff) 왜곡을 막기 위해 PBR 목표가와 PER 목표가를 C¹ 연속 가중평균({tp_m:,.0f}원)했습니다. "
+            fund_type = f"시클리컬 하이브리드 모델 (PBR {weight_nav*100:.0f}% + PER {weight_per*100:.0f}%)"
+            structural_warning = f"⚠️ [시클리컬 완충구간] PBR 목표가와 PER 목표가를 가중평균({tp_m:,.0f}원)했습니다. "
             fallback_blend_flag = True
 
         conservative_bps = bps_val
-        tp_l = bps_val + (bps_val * (expected_roe - required_return) / (1 + required_return - omega_val))
-        tp_l = max(tp_l, bps_val * 0.2)
+        tp_l = max(bps_val + (bps_val * (expected_roe - required_return) / (1 + required_return - omega_val)), bps_val * 0.2)
 
-        if normalized_eps_applied:
-            if weight_per >= 0.05:
-                structural_warning += "(단, 4년 데이터는 장기 사이클 전체를 담기엔 부족해 고점 편향 리스크가 일부 잔존할 수 있습니다.) "
-            structural_warning += f"추가로 턴어라운드 시그널 유실 방지를 위해 장기가치(RIM/PBR) 산출 시 {blend_log_str} 하이브리드 ROE가 사용되었습니다. "
-
+        if normalized_eps_applied and blend_log_str:
+            structural_warning += f"장기가치 산출 시 {blend_log_str} 하이브리드 ROE가 사용되었습니다. "
         if surge_warning_text:
             structural_warning += surge_warning_text
 
@@ -1249,7 +1268,7 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
         if is_financial:
             target_pbr_financial = max(0.4, min(expected_roe / required_return, 1.2))
             tp_m = bps_val * target_pbr_financial
-            fund_type = f"금융지주 특수 모델 (자본효율성 기반 Target PBR {target_pbr_financial:.2f}배)"
+            fund_type = f"금융지주 특수 모델 (Target PBR {target_pbr_financial:.2f}배)"
             structural_warning = f"⚠️ [금융지주 밸류에이션] ROE({expected_roe*100:.1f}%) 연동 적정 PBR 산출."
         else:
             effective_bps = bps_val * 0.5
@@ -1257,60 +1276,55 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
             fund_type = "일반 지주사 특수 모델 (NAV 50% 할인 앵커링)"
             structural_warning = f"⚠️ [지주사 디스카운트] 타겟 PBR 0.5 수준({tp_m:,.0f}원) 앵커링."
             conservative_bps = effective_bps
-            tp_l = effective_bps + (effective_bps * (expected_roe - required_return) / (1 + required_return - omega_val))
-            tp_l = max(tp_l, effective_bps * 0.2)
+            tp_l = max(effective_bps + (effective_bps * (expected_roe - required_return) / (1 + required_return - omega_val)), effective_bps * 0.2)
 
     elif regime == "CONSENSUS_ANCHOR":
         if avg_curr > 0:
             tp_m = avg_curr
             fund_type = f"PER 방식 부적합 (현재 PER {current_per:.0f}배) ➡️ 시장 컨센서스 앵커링"
-            structural_warning = (
-                f"⚠️ [PER 연산 무력화] 현재 시장 PER({current_per:.0f}배)이 EPS 곱셈 밸류에이션의 한계치(80배)를 초과했습니다. "
-                f"시장은 파이프라인/수주잔고 등 테마성 프리미엄으로 이 종목을 평가하고 있습니다. "
-                f"퀀트 엔진은 자체 PER 상한 계산을 포기하고 증권사 평균 목표가({avg_curr:,.0f}원)를 중기 적정가로 잠정 채택합니다."
-            )
+            structural_warning = f"⚠️ [PER 연산 무력화] 현재 PER({current_per:.0f}배)이 80배를 초과해 증권사 평균 목표가({avg_curr:,.0f}원)를 채택합니다."
         else:
             tp_m = mc_res["P50"] if mc_res["P50"] > 0 else current_price * 1.10
-            fund_type = "PER 80배 초과 및 컨센서스 부재 (기술적 밴드 풀백)"
-            structural_warning = "⚠️ [PER 무력화] EPS 기반 밸류에이션 불가 국면이나, 컨센서스 데이터가 없어 기술적 밴드로 대용합니다."
+            fund_type = "PER 80배 초과 및 컨센서스 부재 (기술적 밴드 폴백)"
+            structural_warning = "⚠️ [PER 무력화] 컨센서스 데이터가 없어 기술적 밴드(P50)로 대용합니다."
 
     elif regime == "STANDARD_PER":
         growth_pct_val = max(eps_growth * 100, 5.0)
-        if fund.get('forward_eps_e') is not None and eps_history and eps_history[-1] != 0:
+        if not is_turnaround_base_effect and fund.get('forward_eps_e') is not None and eps_history and eps_history[-1] > 0:
             forward_growth_pct = ((fund['forward_eps_e'] - eps_history[-1]) / abs(eps_history[-1])) * 100
-            growth_pct_val = max(growth_pct_val, forward_growth_pct, 5.0)
-
-        base_cap = max(8.0, min(float_ind_per * 0.8, PER_CAP_CEILING) if float_ind_per > 0 else 8.0)
-        independent_growth_cap = min(growth_pct_val * 1.2, 60.0)
-        dynamic_per_cap = max(base_cap, independent_growth_cap)
+            growth_pct_val = max(growth_pct_val, min(forward_growth_pct, 50.0), 5.0)
 
         if float_ind_per > 0:
+            base_cap = max(8.0, min(float_ind_per * 0.8, PER_CAP_CEILING))
+            dynamic_per_cap = max(base_cap, min(growth_pct_val * 1.2, PER_CAP_CEILING))
             eps_multiplier = (1 + np.log1p(eps_growth)) if eps_growth > 0 else (1 + eps_growth)
             adjusted_ind_per = float_ind_per * eps_multiplier
         else:
-            adjusted_ind_per = dynamic_per_cap
+            dynamic_per_cap = NO_IND_PER_CAP
+            adjusted_ind_per = min(max(8.0, growth_pct_val * 0.8), NO_IND_PER_CAP)
 
         if adjusted_ind_per > dynamic_per_cap:
             fund_type = "상대 가치 (Value Trap 방어 캡 적용)"
-            structural_warning = f"⚠️ [Value Trap 방어] 업종 평균이나 기저효과가 비정상적으로 높습니다. 시스템 한계 PER {dynamic_per_cap:.1f}배로 밸류에이션을 강제 억제합니다."
+            structural_warning = f"⚠️ [Value Trap 방어] 시스템 한계 PER {dynamic_per_cap:.1f}배로 밸류에이션을 억제합니다."
             tp_m = eps_val * dynamic_per_cap
         else:
-            fund_type = "기본 상대 가치 (로그 스케일 업종 평균 수렴)"
+            fund_type = "기본 상대 가치" if float_ind_per > 0 else f"업종 PER 부재 (보수적 PER {adjusted_ind_per:.1f}배 참고치)"
             tp_m = eps_val * adjusted_ind_per
 
         if surge_warning_text:
             structural_warning += surge_warning_text
 
-    if mc_res["P95"] > 0 and tp_m > mc_res["P95"] * 1.2:
+    # 몬테카를로 오버슈팅 억제: P95 초과 시 P75로 보수적 캡핑
+    if mc_res["P95"] > 0 and tp_m > mc_res["P95"]:
         tp_m_original = tp_m
-        tp_m = mc_res["P95"]
+        tp_m = mc_res["P75"] if mc_res["P75"] > 0 else mc_res["P50"]
         monte_carlo_capped_flag = True
-        structural_warning += f"⚠️ [몬테카를로 오버슈팅 억제] 퀀트 수치({tp_m_original:,.0f}원)가 시뮬레이션 P95 상한선({mc_res['P95']:,.0f}원)을 넘어서 가동 보정되었습니다. "
+        structural_warning += f"⚠️ [몬테카를로 오버슈팅 억제] 퀀트 수치({tp_m_original:,.0f}원)가 P95({mc_res['P95']:,.0f}원)를 초과해 보수적 상단 P75({tp_m:,.0f}원)로 보정되었습니다. "
 
     if normalization_skipped_warning:
         structural_warning += normalization_skipped_warning
 
-    # 8. 3x3 교차검증 매트릭스
+    # 8. 3x3 교차검증 매트릭스 (컨센서스 부재 시 분리)
     eps_e_trend = "유지"
     if len(eps_history) >= 2:
         if eps_history[-1] > eps_history[-2] * 1.05:
@@ -1318,7 +1332,14 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
         elif eps_history[-1] < eps_history[-2] * 0.95:
             eps_e_trend = "하향"
 
-    if "상향" in tp_trend:
+    if tp_trend == "부재":
+        if eps_e_trend == "상향":
+            cross_signal, tier, penalty = "No Consensus / 실적 상향 (증권사 리포트 부재, 실적 추세만 양호)", "Tier 1 (Pass)", 0
+        elif eps_e_trend == "하향":
+            cross_signal, tier, penalty = "No Consensus / 실적 하향 (증권사 리포트 부재, 실적 둔화 주의)", "Tier 2 (Warning)", -10
+        else:
+            cross_signal, tier, penalty = "No Consensus / 실적 유지 (증권사 리포트 부재, 중립)", "Tier 1 (Pass)", 0
+    elif "상향" in tp_trend:
         if "상향" in eps_e_trend:
             cross_signal, tier, penalty = "True Bull (목표가 컨센상향 + 실적 상향 ➡️ 건전한 동반 성장)", "Tier 1 (Pass)", 0
         elif "하향" in eps_e_trend:
@@ -1346,9 +1367,6 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
     if is_discovery_mode:
         if data_incomplete:
             pass
-        elif regime in ["NAV_ANCHOR", "CYCLICAL_NAV_ANCHOR", "CYCLICAL_BLEND_CANDIDATE"]:
-            if current_price > 0 and (tp_m <= current_price or tp_l <= current_price):
-                return None
         elif regime == "DEFICIT_TECHNICAL":
             if current_price > 0 and conservative_bps < current_price:
                 return None
@@ -1358,45 +1376,51 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
 
     is_flag_m_inv = (tp_s > tp_m and tp_m > 0)
     is_flag_l_inv = (tp_m > tp_l and tp_l > 0)
-
     flag_m = f"⚠️역전됨 (단기 모멘텀 {tp_s:,.0f}원 대비 중기 가치가 낮음)" if is_flag_m_inv else "정상"
     flag_l = f"⚠️역전됨 (중기 가치 대비 장기 RIM 가치({tp_l:,.0f}원)가 낮음)" if is_flag_l_inv else "정상"
 
+    # 9. 4분면 매핑 진단 (업종 PER 부재 또는 캡핑 시 상대가치 판정 분리)
     quadrant_str = "정상"
     is_overvalued_flag = False
+    relative_val_valid = (float_ind_per > 0 and not monte_carlo_capped_flag and regime in ("STANDARD_PER", "CYCLICAL_BLEND", "CYCLICAL_NAV_ANCHOR", "NAV_ANCHOR"))
+
     if tp_m > 0 and tp_l > 0 and current_price > 0:
         m_gap = (tp_m - current_price) / current_price
         l_gap = (tp_l - current_price) / current_price
 
-        if m_gap > 0 and l_gap > 0:
-            quadrant_str = "저평가 국면 (상대/절대 모두 저평가)"
-        elif m_gap > 0 and l_gap <= 0:
-            quadrant_str = "성장 프리미엄 (상대가치 저평가, 절대가치 고평가)"
-        elif m_gap <= 0 and l_gap > 0:
-            quadrant_str = "가치 함정 의심 (상대가치 고평가, 절대가치 저평가)"
+        if not relative_val_valid:
+            abs_label = "절대가치(RIM) 저평가" if l_gap > 0 else "절대가치(RIM) 고평가"
+            quadrant_str = f"상대가치 산출 불가(참고치) / {abs_label}"
+            if l_gap <= 0:
+                is_overvalued_flag = True
         else:
-            quadrant_str = "고평가 국면 (상대/절대 모두 고평가)"
-            is_overvalued_flag = True
+            if m_gap > 0 and l_gap > 0:
+                quadrant_str = "저평가 국면 (상대/절대 모두 저평가)"
+            elif m_gap > 0 and l_gap <= 0:
+                quadrant_str = "성장 프리미엄 (상대가치 저평가, 절대가치 고평가)"
+            elif m_gap <= 0 and l_gap > 0:
+                quadrant_str = "가치 함정 의심 (상대가치 고평가, 절대가치 저평가)"
+            else:
+                quadrant_str = "고평가 국면 (상대/절대 모두 고평가)"
+                is_overvalued_flag = True
 
     confidence_reasons = []
     if tier == "Tier 3 (Fatal)":
         confidence_reasons.append("3x3 매트릭스 치명적 위험 침체 국면(Tier 3) 진입")
     elif tier == "Tier 2 (Warning)":
         confidence_reasons.append("3x3 매트릭스 밸류 트랩 및 심리 과매도 경고 국면(Tier 2) 진입")
-
     if fallback_penalty_flag:
         confidence_reasons.append("자산가치 폴백 (장부단 손상차손/영업권 과대계상 리스크 반영)")
     if fallback_blend_flag:
         confidence_reasons.append("자산가치 블렌딩 (수익성 저하에 따른 장부단 훼손 리스크 일부 반영)")
     if monte_carlo_capped_flag:
-        confidence_reasons.append("몬테카를로 P95 상한 캡핑 작동 (수학적 오버슈팅 방지)")
-
+        confidence_reasons.append("몬테카를로 P75 상한 캡핑 작동 (수학적 오버슈팅 방지)")
     if is_flag_l_inv:
         confidence_reasons.append("장기 가치 선행 역전 현상 감지 (중기 가치 > 장기 RIM 내재가치)")
     if is_flag_m_inv:
         confidence_reasons.append("중기 모멘텀 역전 현상 감지 (단기 밴드 상단 > 중기 적정가)")
     if is_overvalued_flag:
-        confidence_reasons.append("4분면 진단 상 절대/상대 가치 모두 고평가 국면 진입")
+        confidence_reasons.append("4분면 진단 상 고평가 국면 진입")
     if bool(structural_warning):
         confidence_reasons.append(f"구조적 밸류에이션 변형 작동 ({structural_warning.replace('⚠️', '').strip()})")
     if data_incomplete:
@@ -1406,13 +1430,12 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
     calibrated_map = get_calibrated_confidence()
     if risk_flags in calibrated_map:
         system_confidence = calibrated_map[risk_flags]["rate"]
-        confidence_note = f" (종료 {calibrated_map[risk_flags]['count']}건 실측 기반 자동 갱신)"
+        confidence_note = f" (스크랩북 종료 {calibrated_map[risk_flags]['count']}건 실측 기반 자동 갱신)"
     else:
         system_confidence = max(30, 90 - risk_flags * 15)
-        confidence_note = " (표본 부족, 예비 추정치)"
+        confidence_note = " (스크랩북 실측 미달, 예비 추정치)"
 
     reasons_str = " | ".join(confidence_reasons) if confidence_reasons else "없음 (최상위 안정 규격 충족)"
-
     struct_warn_line = f"   - 구조적 분석: {structural_warning}\n" if structural_warning else ""
     bps_disp_val = f"{bps_val:,.0f}원" if bps_val is not None else "데이터 누락"
 
@@ -1425,8 +1448,8 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
         f"▶ 분석 기준 투자기간: {investment_horizon}\n"
         f"▶ 리스크 팩트 (k={user_k:.1f}): 단기손절 {sl_s:,.0f}원 | 중기손절 {sl_m:,.0f}원 | 장기손절 {sl_l:,.0f}원\n"
         f"▶ [🎲 몬테카를로 시뮬레이션 확률 밴드 (5,000회 연산)]:\n"
-        f"   - 단기(20일) P5 손절지지선: {mc_res_s['P5']:,.0f}원 | P50 중앙값: {mc_res_s['P50']:,.0f}원 | P95 확장상한: {mc_res_s['P95']:,.0f}원\n"
-        f"   - 중기(60일) P5 손절지지선: {mc_res['P5']:,.0f}원 | P50 적정가: {mc_res['P50']:,.0f}원 | P95 확장상한: {mc_res['P95']:,.0f}원\n"
+        f"   - 단기(20일) P5 손절지지선: {mc_res_s['P5']:,.0f}원 | P50 중앙값: {mc_res_s['P50']:,.0f}원 | P75 상단: {mc_res_s['P75']:,.0f}원 | P95 확장상한: {mc_res_s['P95']:,.0f}원\n"
+        f"   - 중기(60일) P5 손절지지선: {mc_res['P5']:,.0f}원 | P50 적정가: {mc_res['P50']:,.0f}원 | P75 상단: {mc_res['P75']:,.0f}원 | P95 확장상한: {mc_res['P95']:,.0f}원\n"
         f"▶ [최종 채택 목표가]\n"
         f"   - 단기 목표가: {tp_s:,.0f}원\n"
         f"   - 중기 목표가: {tp_m:,.0f}원\n"
@@ -1453,9 +1476,9 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
     if tech:
         tech_data_str += f"- 차트/리스크: 현재가 {tech['current']:,.0f} | Beta {beta:.2f} | 20일선 {tech['ma20']:,.0f} | 60일선 {tech['ma60']:,.0f} | MACD {tech['macd']:,.2f} | 변동성(20/60/250일): {daily_vol_20*100:.1f}%/{daily_vol_60*100:.1f}%/{daily_vol_250*100:.1f}%\n"
 
-    fund_str = f"- 업종명: {industry_name}\n"
+    fund_str = f"- 업종명: {industry_name} (시클리컬 여부: {'예' if is_cyclical else '아니오'})\n"
     fund_str += f"- 재무 비율: PER {fund.get('per', '-')} (업종PER {fund.get('industry_per', '-')}) | PBR {fund.get('pbr', '-')} | EPS {eps_str} | BPS {bps_str}\n"
-    fund_str += f"- 분기 실적 추세(단위: 억원, %): 매출액 {fund.get('sales_history', [])} | 영업이익 {fund.get('op_history', [])} | EPS {fund.get('eps_history', [])} | ROE {fund.get('roe_history', [])}\n"
+    fund_str += f"- 분기 실적 추세: 매출액(억원) {fund.get('sales_history', [])} | 영업이익(억원) {fund.get('op_history', [])} | 단일분기 EPS(원) {fund.get('eps_history', [])} | ROE(%, 4분기 누적/연환산) {fund.get('roe_history', [])}\n"
     fund_str += f"- {fund.get('supply_demand', '수급 정보 없음')}\n"
 
     tech_data_str += fund_str
@@ -1464,12 +1487,8 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
     return {
         "ticker": ticker,
         "name": name,
-        "tp_s": tp_s,
-        "tp_m": tp_m,
-        "tp_l": tp_l,
-        "sl_s": sl_s,
-        "sl_m": sl_m,
-        "sl_l": sl_l,
+        "tp_s": tp_s, "tp_m": tp_m, "tp_l": tp_l,
+        "sl_s": sl_s, "sl_m": sl_m, "sl_l": sl_l,
         "current_price": current_price,
         "conservative_bps": conservative_bps,
         "tech_data_str": tech_data_str,
