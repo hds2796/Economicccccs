@@ -562,46 +562,46 @@ def get_advanced_fundamental_data(code):
         "sales_history": [], "op_history": [], "eps_history": [], "roe_history": [], "annual_eps_history": [],
         "forward_eps_e": None, "forward_roe_e": None, "consensus_source": "Past Actual (A)"
     }
-    headers = {'User-Agent': 'Mozilla/5.0'}
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Referer': 'https://finance.naver.com/'
+    }
     session = get_session()
+
+    def parse_num(text):
+        cleaned = re.sub(r'[^\d.\-]', '', str(text or ''))
+        try:
+            return float(cleaned) if cleaned and cleaned not in ('-', '.') else None
+        except ValueError:
+            return None
+
+    # 1. PC 네이버 금융 HTML 파싱 (인코딩 명시)
     try:
         url = f"https://finance.naver.com/item/main.naver?code={code}"
         res = session.get(url, headers=headers, timeout=5)
-        soup = BeautifulSoup(res.text, "html.parser")
+        html_text = res.content.decode('euc-kr', 'ignore')
+        soup = BeautifulSoup(html_text, "html.parser")
 
         try:
             trade_compare = soup.find("div", class_="trade_compare")
             if trade_compare:
                 th_tags = trade_compare.find_all("th", scope="col")
-                if th_tags and len(th_tags) > 0:
-                    a_tag = th_tags[0].find("a")
-                    if a_tag:
-                        data["industry_name"] = a_tag.get_text().strip()
+                if th_tags and th_tags[0].find("a"):
+                    data["industry_name"] = th_tags[0].find("a").get_text().strip()
         except Exception:
             pass
 
-        per_elem = soup.find(id="_per")
-        if per_elem:
+        if per_elem := soup.find(id="_per"):
             data["per"] = per_elem.get_text().strip()
 
-        eps_elem = soup.find(id="_eps")
-        if eps_elem:
-            try:
-                val = eps_elem.get_text().strip().replace(',', '')
-                if val and val.replace('.', '', 1).replace('-', '', 1).isdigit():
-                    data["eps"] = float(val)
-            except Exception:
-                pass
+        if eps_elem := soup.find(id="_eps"):
+            data["eps"] = parse_num(eps_elem.get_text())
 
-        cns_eps_elem = soup.find(id="_cns_eps")
-        if cns_eps_elem:
-            try:
-                val = cns_eps_elem.get_text().strip().replace(',', '')
-                if val and val.replace('.', '', 1).replace('-', '', 1).isdigit():
-                    data["forward_eps_e"] = float(val)
-                    data["consensus_source"] = "Forward Estimate (_cns_eps)"
-            except Exception:
-                pass
+        if cns_eps_elem := soup.find(id="_cns_eps"):
+            val = parse_num(cns_eps_elem.get_text())
+            if val is not None:
+                data["forward_eps_e"] = val
+                data["consensus_source"] = "Forward Estimate (_cns_eps)"
 
         cop_table = soup.find("div", class_="cop_analysis")
         if cop_table:
@@ -609,11 +609,8 @@ def get_advanced_fundamental_data(code):
             try:
                 thead_trs = cop_table.find("thead").find_all("tr")
                 forward_idx = -1
-
                 if len(thead_trs) > 1:
-                    date_ths = thead_trs[1].find_all("th")
-                    headers_text = [th.get_text().strip() for th in date_ths]
-
+                    headers_text = [th.get_text().strip() for th in thead_trs[1].find_all("th")]
                     for idx, h_txt in enumerate(headers_text):
                         if "(E)" in h_txt:
                             forward_idx = idx
@@ -623,18 +620,16 @@ def get_advanced_fundamental_data(code):
                 if tbody:
                     for tr in tbody.find_all("tr"):
                         th_title = tr.find("th").get_text().strip() if tr.find("th") else ""
-                        tds = tr.find_all("td")
-                        td_values = [td.get_text().strip().replace(',', '') for td in tds]
-
-                        valid_nums = [float(v) for v in td_values if v and v.replace('.', '', 1).replace('-', '', 1).isdigit()]
+                        td_values = [td.get_text().strip().replace(',', '') for td in tr.find_all("td")]
+                        valid_nums = [v for v in (parse_num(x) for x in td_values) if v is not None]
 
                         annual_vals = valid_nums[:4] if len(valid_nums) >= 4 else valid_nums
                         quarterly_vals = valid_nums[4:] if len(valid_nums) > 4 else valid_nums
 
-                        if "매출액" == th_title or "매출액" in th_title:
+                        if "매출액" in th_title:
                             if quarterly_vals:
                                 data["sales_history"] = quarterly_vals[-3:]
-                        elif "영업이익" == th_title or th_title.startswith("영업이익"):
+                        elif th_title.startswith("영업이익"):
                             if quarterly_vals:
                                 data["op_history"] = quarterly_vals[-3:]
                         elif "EPS" in th_title:
@@ -644,9 +639,8 @@ def get_advanced_fundamental_data(code):
                                 data["eps_history"] = quarterly_vals[-3:] if len(quarterly_vals) >= 3 else valid_nums[-3:]
                                 data["annual_eps_history"] = annual_vals
                             if data["forward_eps_e"] is None and forward_idx != -1 and len(td_values) > forward_idx:
-                                target_v = td_values[forward_idx]
-                                if target_v and target_v.replace('.', '', 1).replace('-', '', 1).isdigit():
-                                    data["forward_eps_e"] = float(target_v)
+                                if (v := parse_num(td_values[forward_idx])) is not None:
+                                    data["forward_eps_e"] = v
                                     data["consensus_source"] = "Forward Estimate (E)"
                         elif "BPS" in th_title:
                             if valid_nums:
@@ -655,9 +649,8 @@ def get_advanced_fundamental_data(code):
                             if valid_nums:
                                 data["roe_history"] = valid_nums[-3:]
                             if forward_idx != -1 and len(td_values) > forward_idx:
-                                target_v = td_values[forward_idx]
-                                if target_v and target_v.replace('.', '', 1).replace('-', '', 1).isdigit():
-                                    data["forward_roe_e"] = float(target_v)
+                                if (v := parse_num(td_values[forward_idx])) is not None:
+                                    data["forward_roe_e"] = v
             except Exception:
                 pass
 
@@ -669,11 +662,9 @@ def get_advanced_fundamental_data(code):
 
         url_frgn = f"https://finance.naver.com/item/frgn.naver?code={code}"
         res_frgn = session.get(url_frgn, headers=headers, timeout=5)
-        soup_frgn = BeautifulSoup(res_frgn.text, "html.parser")
+        soup_frgn = BeautifulSoup(res_frgn.content.decode('euc-kr', 'ignore'), "html.parser")
 
-        inst_sum_5, fore_sum_5 = 0, 0
-        inst_sum_20, fore_sum_20 = 0, 0
-        count = 0
+        inst_sum_5, fore_sum_5, inst_sum_20, fore_sum_20, count = 0, 0, 0, 0, 0
         for tr in soup_frgn.find_all("tr", {"onmouseover": "mouseOver(this)"}):
             if count >= 20:
                 break
@@ -692,13 +683,36 @@ def get_advanced_fundamental_data(code):
                     pass
         if count > 0:
             data["supply_demand"] = f"[수급 동향] 최근 5일(기관 {inst_sum_5:+,}주 / 외인 {fore_sum_5:+,}주) | 최근 20일(기관 {inst_sum_20:+,}주 / 외인 {fore_sum_20:+,}주)"
-
-        if data.get("forward_roe_e") is None:
-            if data.get("forward_eps_e") is not None and data.get("bps") is not None and data["bps"] > 0:
-                data["forward_roe_e"] = round((data["forward_eps_e"] / data["bps"]) * 100, 2)
-
     except Exception:
         pass
+
+    # 2. 폴백: EPS 또는 BPS가 누락된 경우 네이버 모바일 JSON API로 보완
+    if data["eps"] is None or data["bps"] is None or data["per"] == "-":
+        try:
+            m_headers = {'User-Agent': headers['User-Agent'], 'Referer': 'https://m.stock.naver.com/'}
+            m_res = session.get(f"https://m.stock.naver.com/api/stock/{code}/integration", headers=m_headers, timeout=5).json()
+            for info in m_res.get("totalInfos", []):
+                key = info.get("code", "")
+                val = info.get("value", "")
+                if key == "eps" and data["eps"] is None:
+                    data["eps"] = parse_num(val)
+                elif key == "bps" and data["bps"] is None:
+                    data["bps"] = parse_num(val)
+                elif key == "per" and data["per"] == "-":
+                    data["per"] = str(val).replace("배", "").strip()
+                elif key == "pbr" and data["pbr"] == "-":
+                    data["pbr"] = str(val).replace("배", "").strip()
+                elif key == "cnsEps" and data["forward_eps_e"] is None:
+                    if (v := parse_num(val)) is not None:
+                        data["forward_eps_e"] = v
+                        data["consensus_source"] = "Forward Estimate (Mobile API)"
+        except Exception:
+            pass
+
+    if data.get("forward_roe_e") is None:
+        if data.get("forward_eps_e") is not None and data.get("bps") is not None and data["bps"] > 0:
+            data["forward_roe_e"] = round((data["forward_eps_e"] / data["bps"]) * 100, 2)
+
     return data
 
 @st.cache_data(ttl=600)
@@ -1476,7 +1490,7 @@ def run_single_portfolio_diagnosis(p_row, eval_horizon, user_k, price_map_watch,
         f"---\n"
         f"**📖 핵심 투자 스토리 (Investment Story)**\n\n"
         f"**📊 {eval_horizon} 맞춤형 팩트 분석 (몬테카를로 확률 밴드 포함)**\n\n"
-        f"**🛑 AI 자기검증: 이 분석이 틀릴 가능성 3가지 (Bear 고증)**\n\n"
+        f"**🛑 AI 자기검증: 이 분석이 틀릴 가능성 3가지 (Bear Case)**\n\n"
         f"**🏢 [참고] 주요 증권사 목표가 변동 내역**\n"
         f"(로그에 제공된 증권사 변동 내역을 목록화하여 기재)\n"
     )
@@ -1615,12 +1629,15 @@ with tab1:
             with st.spinner("Lite 모델 압축 중..."):
                 lite_summary = call_gemini_lite_summary(f"다음 뉴스를 요약하라:\n\n{news_str}")
             with st.spinner("Hydrogen 모델 분석 중..."):
-                st.write_stream(
-                    call_gemini_stream_with_fallback(
-                        f"지표:\n{json.dumps(g_data.get('market_status', {}))}\n\n요약:\n{lite_summary}\n\n시장 흐름 심층 분석 서술.",
-                        model=FAST_MODEL_NAME
-                    )
+                briefing_prompt = (
+                    f"[실시간 시장 지표]\n{json.dumps(g_data.get('market_status', {}), ensure_ascii=False)}\n\n"
+                    f"[실시간 뉴스 요약]\n{lite_summary}\n\n"
+                    f"위 지표와 뉴스를 바탕으로 아래 형식에 맞춰 간결하고 명확하게 실시간 시황 브리핑을 작성하십시오.\n"
+                    f"### 1. 현재 장세 핵심 요약 (3줄 이내)\n"
+                    f"### 2. 지수·환율 변동 원인 및 매크로 해석\n"
+                    f"### 3. 수급·이슈 주목 섹터 및 단기 대응 포인트\n"
                 )
+                st.write_stream(call_gemini_stream_with_fallback(briefing_prompt, model=FAST_MODEL_NAME))
 
 with tab2:
     st.subheader("핵심 경제 종합 브리핑 및 시장 심리")
@@ -1769,7 +1786,12 @@ with tab2:
             f"2. 제공된 [퀀트 엔진 로그]를 분석하여 가장 매력적인 핫픽 2종목을 엄선하십시오.\n"
             f"3. 핫픽 종목 작성 시 로그에 찍힌 **[현재가], [우리의 시스템 퀀트 중기 목표가(tp_m)], [몬테카를로 P50 적정가]**를 모두 명시하십시오.\n"
             f"4. 강세/약세 논리 서술 시 차트 데이터와 밸류에이션 숫자를 인용하십시오.\n"
-            f"5. 브리핑 결과를 바탕으로 오늘의 종합 시장 심리 수치(0~100)를 산출하여 반드시 마지막에 [SENTIMENT_SCORE]: 50 형식으로 출력할 것.\n\n"
+            f"5. 오늘의 종합 시장 심리 수치(0~100)를 아래 기준표에 따라 정밀하게 산출하여 마지막에 [SENTIMENT_SCORE]: 50 형식으로 출력하십시오.\n"
+            f"   - 0~20: 극단적 공포 (패닉 매도, 시스템 위기, 급락)\n"
+            f"   - 21~40: 공포 (약세장, 부정적 매크로 우세, 투심 위축)\n"
+            f"   - 41~60: 중립 (방향성 탐색, 호재/악재 혼조)\n"
+            f"   - 61~80: 탐욕 (강세장, 실적/유동성 모멘텀 우세)\n"
+            f"   - 81~100: 극단적 탐욕 (과열, FOMO, 밸류에이션 부담)\n"
             f"6. {CONSENSUS_CAVEAT_RULE}\n\n"
             f"=== 리포트 출력 포맷 ===\n"
             f"## 📰 1. 글로벌 매크로 국면 및 주도 섹터 심층 브리핑\n\n"
@@ -1892,7 +1914,7 @@ with tab3:
                             l_sum = call_gemini_lite_summary(f"아래 상위 30개 뉴스를 바탕으로 {sec} 섹터의 핵심 모멘텀을 요약하라:\n{top_30_titles}")
                             st.write(
                                 call_gemini_with_fallback(
-                                    f"[{sec} 요약]\n{l_sum}\n\n위 요약을 바탕으로 해당 섹터의 주도주 흐름 및 향후 모멘텀을 심층 분석하라.",
+                                    f"[{sec} 요약]\n{l_sum}\n\n위 요약을 바탕으로 해당 섹터의 주도주 흐름, 핵심 호재/리스크, 향후 모멘텀을 심층 분석하라.",
                                     model=FAST_MODEL_NAME
                                 )
                             )
@@ -1919,7 +1941,12 @@ with tab4:
                 )
 
             with st.spinner("[2단계] 후보군 종목 코드 매핑 중..."):
-                prompt = f"투자 [{investment_horizon}] 모멘텀 수혜 예상 종목 15개의 '종목명'만 JSON 배열로 출력하라.\n\n{momentum_context}\n\n※ 특정 기업 하드코딩 없이 상장된 우량주 중심 [\"기업A\", \"기업B\"] 형태의 순수 JSON만 반환하시오."
+                prompt = (
+                    f"투자 [{investment_horizon}] 모멘텀 수혜 예상 종목 15개의 '종목명'만 JSON 배열로 출력하라.\n\n"
+                    f"{momentum_context}\n\n"
+                    f"※ 반드시 대한민국 코스피·코스닥 상장사만 출력하라(미국·해외 주식, ETF, 비상장사 절대 제외).\n"
+                    f"※ 티커 번호나 괄호 없이 순수 한국어 종목명만 [\"기업A\", \"기업B\"] 형태의 JSON 배열로 반환하시오."
+                )
                 res = call_gemini_with_fallback(prompt, model=LITE_MODEL_NAME)
 
                 names = extract_stock_names_from_json(res)
@@ -1972,7 +1999,8 @@ with tab4:
                     extra_prompt = (
                         f"[시장 모멘텀]\n{momentum_context}\n\n"
                         f"위 모멘텀의 수혜가 예상되는 투자 [{investment_horizon}] 종목 중 다음 코드를 제외하고 {deficit}개의 '종목명'만 JSON 배열로 출력하라.\n"
-                        f"(제외: {', '.join(tried_tickers)})\n\n※ 다른 설명 생략."
+                        f"(제외: {', '.join(tried_tickers)})\n"
+                        f"※ 반드시 대한민국 코스피·코스닥 상장사만 출력하라(해외 주식, ETF 제외). 다른 설명 생략."
                     )
                     extra_res = call_gemini_with_fallback(extra_prompt, model=LITE_MODEL_NAME)
 
@@ -2034,7 +2062,7 @@ with tab4:
                     f"=== 리포트 작성 포맷 ===\n"
                     f"<ANALYSIS_종목티커>\n"
                     f"### 📌 [종목명] ([티커])\n"
-                    f"**🎯 투자의견: [매수 / 유지 / 비중축소 / 손절]**\n"
+                    f"**🎯 투자의견: [매수 / 분할매수 / 관망]**\n"
                     f"- **현재가:** 000원\n"
                     f"- **단기 목표가(기술적 상단):** [00원]\n"
                     f"- **중기 적정가(성장 가치 / P50):** [00원]\n"
