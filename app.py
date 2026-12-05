@@ -1129,11 +1129,11 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
     mc_res_s = run_monte_carlo_simulation(current_price, expected_annual_return, daily_vol_20, days=20, simulations=5000)
 
     # 4. 리스크 관리 손절/목표 밴드
-    sl_s_base = current_price * (1 - min(user_k * daily_vol_20 * np.sqrt(20), 0.15)) if daily_vol_20 > 0 else current_price * 0.95
-    sl_s = min(sl_s_base, mc_res_s["P5"]) if mc_res_s["P5"] > 0 else sl_s_base
-    sl_m = current_price * (1 - min(user_k * daily_vol_60 * np.sqrt(60), 0.30)) if daily_vol_60 > 0 else current_price * 0.90
-    sl_l = current_price * (1 - min(user_k * daily_vol_250 * np.sqrt(250), 0.50)) if daily_vol_250 > 0 else current_price * 0.80
-    tp_s_raw = current_price * min(1 + 0.8 * user_k * daily_vol_20 * np.sqrt(20), 1.20) if daily_vol_20 > 0 else current_price * 1.05
+    # 4. 리스크 관리 손절/목표 밴드 (k 계수 직접 반영, 상한 캡 완화)
+    sl_s = current_price * (1 - min(user_k * daily_vol_20 * np.sqrt(20), 0.25)) if daily_vol_20 > 0 else current_price * 0.95
+    sl_m = current_price * (1 - min(user_k * daily_vol_60 * np.sqrt(60), 0.45)) if daily_vol_60 > 0 else current_price * 0.90
+    sl_l = current_price * (1 - min(user_k * daily_vol_250 * np.sqrt(250), 0.65)) if daily_vol_250 > 0 else current_price * 0.80
+    tp_s_raw = current_price * min(1 + 0.8 * user_k * daily_vol_20 * np.sqrt(20), 1.25) if daily_vol_20 > 0 else current_price * 1.05
     tp_s = min(tp_s_raw, mc_res_s["P75"]) if mc_res_s["P75"] > current_price else tp_s_raw
 
     # 5. 증권사 컨센서스 연산 (0건일 때 '부재'로 분리)
@@ -1526,7 +1526,17 @@ def run_single_portfolio_diagnosis(p_row, eval_horizon, user_k, price_map_watch,
 
     extra_ctx = f"\n현재가: {current:,.0f}\n"
     if is_owned and avg_price > 0 and current > 0:
-        extra_ctx += f"[내 계좌 정보] 평단가: {avg_price:,.0f} | 현재 수익률: {((current - avg_price) / avg_price * 100):+.1f}%\n"
+        extra_ctx += f"[내 계좌 정보] 보유 중 | 평단가: {avg_price:,.0f} | 현재 수익률: {((current - avg_price) / avg_price * 100):+.1f}%\n"
+        opinion_choices = "[추가매수 / 유지 / 비중축소 / 손절]"
+        position_guide = "계좌 수익률과 주가의 위치를 참고하여 추가매수/유지/비중축소/손절 여부를 권고하십시오."
+    elif is_owned:
+        extra_ctx += "[내 계좌 정보] 보유 중 (평단가 미입력)\n"
+        opinion_choices = "[추가매수 / 유지 / 비중축소 / 손절]"
+        position_guide = "현재 보유 중인 종목이므로 추가매수/유지/비중축소/손절 여부를 권고하십시오."
+    else:
+        extra_ctx += "[내 계좌 정보] 미보유 (신규 매수 검토 중)\n"
+        opinion_choices = "[매수 / 분할매수 / 관망 / 진입 보류]"
+        position_guide = "현재 미보유 상태이므로 신규 진입 관점에서 매수/분할매수/관망/진입 보류 중 하나를 권고하십시오. ('유지', '비중축소', '손절' 같은 보유자용 표현은 절대 쓰지 마십시오.)"
 
     target_news = my_stock_news_pool.get(name, [])
     if target_news:
@@ -1536,7 +1546,7 @@ def run_single_portfolio_diagnosis(p_row, eval_horizon, user_k, price_map_watch,
 
     if "단기" in eval_horizon:
         persona_t5 = "단기 스윙 트레이더"
-        t5_strategy = "▶ [단기 전략]: 파이썬 로그의 몬테카를로 확률 밴드, 20일 수급 및 차트 흐름 위주로 매수/손절을 판단하십시오."
+        t5_strategy = "▶ [단기 전략]: 파이썬 로그의 몬테카를로 확률 밴드, 20일 수급 및 차트 흐름 위주로 판단하십시오."
     elif "중기" in eval_horizon:
         persona_t5 = "가치/성장 투자 애널리스트"
         t5_strategy = "▶ [중기 전략]: 실적 증감 추세, 선행 이익 가이드라인, 몬테카를로 P50 적정가 및 4분면 매핑 진단에 집중하십시오."
@@ -1550,12 +1560,12 @@ def run_single_portfolio_diagnosis(p_row, eval_horizon, user_k, price_map_watch,
         f"=== ⚠️ AI 분석 지침 ===\n"
         f"1. 결론을 맨 앞에 배치하는 구조(BLUF)를 준수하십시오.\n"
         f"2. {t5_strategy}\n"
-        f"3. 계좌 수익률과 주가의 위치를 참고하여 추가매수/유지/비중축소/손절 여부를 권고하십시오.\n"
-        f"4. 파이썬 로그에 찍힌 몬테카를로 확률 밴드(P5, P50, P95) 및 3x3 시그널 해설을 포함하여 직관적으로 이해할 수 있게 작성하십시오.\n"
+        f"3. {position_guide}\n"
+        f"4. 파이썬 로그에 찍힌 몬테카를로 확률 밴드(P5, P50, P75, P95) 및 3x3 시그널 해설을 포함하여 직관적으로 이해할 수 있게 작성하십시오.\n"
         f"5. [자기 검증 - 치명적 리스크] 스스로 도출한 결론이 틀릴 가능성 3가지를 서술하십시오.\n\n"
         f"6. {CONSENSUS_CAVEAT_RULE}\n\n"
         f"=== 리포트 작성 포맷 ===\n"
-        f"**🎯 투자의견: [매수 / 유지 / 비중축소 / 손절]**\n"
+        f"**🎯 투자의견: {opinion_choices}**\n"
         f"- **현재가:** 000원\n"
         f"- **목표가:** [{eval_horizon} 목표가 00원]\n"
         f"- **시스템 손절가:** [{eval_horizon} 손절가 00원]\n"
