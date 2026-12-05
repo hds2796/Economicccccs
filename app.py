@@ -66,6 +66,7 @@ db_backup_lock = threading.Lock()
 db_schema_lock = threading.Lock()
 xml_parse_lock = threading.Lock()
 db_write_lock = threading.Lock()
+dart_init_lock = threading.Lock()
 thread_local = threading.local()
 
 def get_session():
@@ -193,15 +194,21 @@ def fetch_holding_ticker_list_from_db():
     financial_holdings = [row[0] for row in rows if row[1] == 1]
     return normal_holdings, financial_holdings
 
-@st.cache_resource
-def initialize_dart_codes():
+def ensure_dart_codes_loaded():
     if not DART_API_KEY:
-        return
-    try:
-        c.execute("SELECT count(*) FROM dart_corp_codes")
-        if c.fetchone()[0] == 0:
+        return False
+    with dart_init_lock:
+        try:
+            local_conn = sqlite3.connect('market_analysis.db', check_same_thread=False, timeout=30)
+            local_c = local_conn.cursor()
+            local_c.execute("SELECT count(*) FROM dart_corp_codes")
+            if local_c.fetchone()[0] > 0:
+                local_conn.close()
+                return True
+
             url = f"https://opendart.fss.or.kr/api/corpCode.xml?crtfc_key={DART_API_KEY}"
-            res = requests.get(url, timeout=15)
+            res = requests.get(url, timeout=20)
+            res.raise_for_status()
             with zipfile.ZipFile(io.BytesIO(res.content)) as z:
                 with z.open('CORPCODE.xml') as f:
                     tree = ET.parse(f)
@@ -212,12 +219,14 @@ def initialize_dart_codes():
                         if lst.findtext('stock_code') and lst.findtext('stock_code').strip()
                     ]
                     with db_write_lock:
-                        c.executemany("INSERT OR IGNORE INTO dart_corp_codes (corp_code, corp_name, stock_code) VALUES (?, ?, ?)", data)
-                        conn.commit()
-    except Exception:
-        pass
+                        local_c.executemany("INSERT OR IGNORE INTO dart_corp_codes (corp_code, corp_name, stock_code) VALUES (?, ?, ?)", data)
+                        local_conn.commit()
+            local_conn.close()
+            return len(data) > 0
+        except Exception:
+            return False
 
-initialize_dart_codes()
+ensure_dart_codes_loaded()
 
 # =======================================================
 # 드라이브 백업 및 복구
@@ -543,16 +552,27 @@ def get_dart_filings(stock_code):
         local_conn.close()
 
         if not row:
+            if ensure_dart_codes_loaded():
+                local_conn = sqlite3.connect('market_analysis.db', check_same_thread=False)
+                local_c = local_conn.cursor()
+                local_c.execute("SELECT corp_code FROM dart_corp_codes WHERE stock_code = ?", (stock_code,))
+                row = local_c.fetchone()
+                local_conn.close()
+
+        if not row:
             return "DART 매핑 데이터 없음"
+
         bgn_de = (now_kst() - timedelta(days=90)).strftime("%Y%m%d")
         url = f"https://opendart.fss.or.kr/api/list.json?crtfc_key={DART_API_KEY}&corp_code={row[0]}&bgn_de={bgn_de}&page_count=5"
         session = get_session()
-        res = session.get(url, timeout=5).json()
+        res = session.get(url, timeout=10).json()
         if res.get("status") == "000":
             return "\n".join([f"- [{i['rcept_dt']}] {i['report_nm']}" for i in res.get("list", [])])
-        return "최근 3개월 주요 공시 없음"
-    except Exception:
-        return "DART 조회 실패"
+        if res.get("status") == "013":
+            return "최근 3개월 주요 공시 없음"
+        return f"DART 응답 코드({res.get('status')}): {res.get('message', '조회 실패')}"
+    except Exception as e:
+        return f"DART 조회 실패 ({e})"
 
 @st.cache_data(ttl=600)
 def get_advanced_fundamental_data(code):
@@ -562,10 +582,9 @@ def get_advanced_fundamental_data(code):
         "sales_history": [], "op_history": [], "eps_history": [], "roe_history": [], "annual_eps_history": [],
         "forward_eps_e": None, "forward_roe_e": None, "consensus_source": "Past Actual (A)"
     }
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        'Referer': 'https://finance.naver.com/'
-    }
+    ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+    m_headers = {'User-Agent': ua, 'Referer': 'https://m.stock.naver.com/'}
+    pc_headers = {'User-Agent': ua, 'Referer': 'https://finance.naver.com/'}
     session = get_session()
 
     def parse_num(text):
@@ -575,137 +594,169 @@ def get_advanced_fundamental_data(code):
         except ValueError:
             return None
 
-    # 1. PC 네이버 금융 HTML 파싱 (인코딩 명시)
+    def parse_mobile_finance(fin_json):
+        """네이버 모바일 재무 JSON(finance/quarter, finance/annual) 파싱"""
+        out = {}
+        fin_info = fin_json.get("financeInfo") if isinstance(fin_json, dict) else None
+        if not fin_info:
+            return out
+        title_list = fin_info.get("trTitleList", [])
+        row_list = fin_info.get("rowList", [])
+
+        actual_keys = [t.get("key") for t in title_list if t.get("key") and str(t.get("isConsensus", "N")).upper() != "Y"]
+        consensus_keys = [t.get("key") for t in title_list if t.get("key") and str(t.get("isConsensus", "N")).upper() == "Y"]
+
+        for row in row_list:
+            r_title = str(row.get("title", "")).strip()
+            cols = row.get("columns", {})
+            actual_vals = []
+            for k in actual_keys:
+                cell = cols.get(k, {})
+                v = parse_num(cell.get("value") if isinstance(cell, dict) else cell)
+                if v is not None:
+                    actual_vals.append(v)
+
+            cons_val = None
+            for k in consensus_keys:
+                cell = cols.get(k, {})
+                v = parse_num(cell.get("value") if isinstance(cell, dict) else cell)
+                if v is not None:
+                    cons_val = v
+                    break
+
+            out[r_title] = {"actual": actual_vals, "consensus": cons_val}
+        return out
+
+    # 1. [우선] 네이버 모바일 JSON API: 기본 지표 (EPS, BPS, PER, PBR, 업종)
     try:
-        url = f"https://finance.naver.com/item/main.naver?code={code}"
-        res = session.get(url, headers=headers, timeout=5)
-        html_text = res.content.decode('euc-kr', 'ignore')
-        soup = BeautifulSoup(html_text, "html.parser")
+        m_int = session.get(f"https://m.stock.naver.com/api/stock/{code}/integration", headers=m_headers, timeout=5).json()
+        for info in m_int.get("totalInfos", []):
+            key = info.get("code", "")
+            val = info.get("value", "")
+            if key == "eps":
+                data["eps"] = parse_num(val)
+            elif key == "bps":
+                data["bps"] = parse_num(val)
+            elif key == "per":
+                cleaned_per = str(val).replace("배", "").strip()
+                if cleaned_per:
+                    data["per"] = cleaned_per
+            elif key == "pbr":
+                cleaned_pbr = str(val).replace("배", "").strip()
+                if cleaned_pbr:
+                    data["pbr"] = cleaned_pbr
+            elif key == "cnsEps":
+                if (v := parse_num(val)) is not None:
+                    data["forward_eps_e"] = v
+                    data["consensus_source"] = "Forward Estimate (Mobile API)"
 
-        try:
-            trade_compare = soup.find("div", class_="trade_compare")
-            if trade_compare:
-                th_tags = trade_compare.find_all("th", scope="col")
-                if th_tags and th_tags[0].find("a"):
-                    data["industry_name"] = th_tags[0].find("a").get_text().strip()
-        except Exception:
-            pass
+        if ind_info := m_int.get("industryCompareInfo"):
+            if ind_name := ind_info.get("industryName"):
+                data["industry_name"] = ind_name
+            if ind_per := ind_info.get("industryPer"):
+                data["industry_per"] = str(ind_per).replace("배", "").strip()
+    except Exception:
+        pass
 
-        if per_elem := soup.find(id="_per"):
-            data["per"] = per_elem.get_text().strip()
+    # 2. [우선] 네이버 모바일 JSON API: 분기 실적 (매출, 영업이익, EPS, ROE, BPS)
+    try:
+        q_json = session.get(f"https://m.stock.naver.com/api/stock/{code}/finance/quarter", headers=m_headers, timeout=5).json()
+        q_parsed = parse_mobile_finance(q_json)
+        if q_parsed:
+            data["quarter_trend"] = "모바일 분기실적 JSON 파싱 완료"
+            for r_title, vals in q_parsed.items():
+                act = vals["actual"]
+                if "매출액" in r_title and act:
+                    data["sales_history"] = act[-3:]
+                elif r_title.startswith("영업이익") and act:
+                    data["op_history"] = act[-3:]
+                elif "EPS" in r_title:
+                    if act:
+                        data["eps_history"] = act[-3:]
+                        if data["eps"] is None:
+                            data["eps"] = act[-1]
+                elif "BPS" in r_title and act:
+                    if data["bps"] is None:
+                        data["bps"] = act[-1]
+                elif "ROE" in r_title and act:
+                    data["roe_history"] = act[-3:]
+    except Exception:
+        pass
 
-        if eps_elem := soup.find(id="_eps"):
-            data["eps"] = parse_num(eps_elem.get_text())
+    # 3. [우선] 네이버 모바일 JSON API: 연간 실적 (시클리컬 4년 EPS, 선행 EPS/ROE)
+    try:
+        a_json = session.get(f"https://m.stock.naver.com/api/stock/{code}/finance/annual", headers=m_headers, timeout=5).json()
+        a_parsed = parse_mobile_finance(a_json)
+        if a_parsed:
+            for r_title, vals in a_parsed.items():
+                act, cons = vals["actual"], vals["consensus"]
+                if "EPS" in r_title:
+                    if act:
+                        data["annual_eps_history"] = act[-4:]
+                        if data["eps"] is None:
+                            data["eps"] = act[-1]
+                    if data["forward_eps_e"] is None and cons is not None:
+                        data["forward_eps_e"] = cons
+                        data["consensus_source"] = "Forward Estimate (Annual E)"
+                elif "BPS" in r_title and act and data["bps"] is None:
+                    data["bps"] = act[-1]
+                elif "ROE" in r_title:
+                    if not data["roe_history"] and act:
+                        data["roe_history"] = act[-3:]
+                    if data["forward_roe_e"] is None and cons is not None:
+                        data["forward_roe_e"] = cons
+    except Exception:
+        pass
 
-        if cns_eps_elem := soup.find(id="_cns_eps"):
-            val = parse_num(cns_eps_elem.get_text())
-            if val is not None:
-                data["forward_eps_e"] = val
-                data["consensus_source"] = "Forward Estimate (_cns_eps)"
-
-        cop_table = soup.find("div", class_="cop_analysis")
-        if cop_table:
-            data["quarter_trend"] = "기업실적분석 테이블 파싱 완료"
-            try:
-                thead_trs = cop_table.find("thead").find_all("tr")
-                forward_idx = -1
-                if len(thead_trs) > 1:
-                    headers_text = [th.get_text().strip() for th in thead_trs[1].find_all("th")]
-                    for idx, h_txt in enumerate(headers_text):
-                        if "(E)" in h_txt:
-                            forward_idx = idx
-                            break
-
-                tbody = cop_table.find("tbody")
-                if tbody:
-                    for tr in tbody.find_all("tr"):
-                        th_title = tr.find("th").get_text().strip() if tr.find("th") else ""
-                        td_values = [td.get_text().strip().replace(',', '') for td in tr.find_all("td")]
-                        valid_nums = [v for v in (parse_num(x) for x in td_values) if v is not None]
-
-                        annual_vals = valid_nums[:4] if len(valid_nums) >= 4 else valid_nums
-                        quarterly_vals = valid_nums[4:] if len(valid_nums) > 4 else valid_nums
-
-                        if "매출액" in th_title:
-                            if quarterly_vals:
-                                data["sales_history"] = quarterly_vals[-3:]
-                        elif th_title.startswith("영업이익"):
-                            if quarterly_vals:
-                                data["op_history"] = quarterly_vals[-3:]
-                        elif "EPS" in th_title:
-                            if valid_nums:
-                                if data["eps"] is None:
-                                    data["eps"] = valid_nums[-1]
-                                data["eps_history"] = quarterly_vals[-3:] if len(quarterly_vals) >= 3 else valid_nums[-3:]
-                                data["annual_eps_history"] = annual_vals
-                            if data["forward_eps_e"] is None and forward_idx != -1 and len(td_values) > forward_idx:
-                                if (v := parse_num(td_values[forward_idx])) is not None:
-                                    data["forward_eps_e"] = v
-                                    data["consensus_source"] = "Forward Estimate (E)"
-                        elif "BPS" in th_title:
-                            if valid_nums:
-                                data["bps"] = valid_nums[-1]
-                        elif "ROE" in th_title:
-                            if valid_nums:
-                                data["roe_history"] = valid_nums[-3:]
-                            if forward_idx != -1 and len(td_values) > forward_idx:
-                                if (v := parse_num(td_values[forward_idx])) is not None:
-                                    data["forward_roe_e"] = v
-            except Exception:
-                pass
-
-        for th in soup.find_all("th"):
-            if "동일업종 PER" in th.get_text():
-                td = th.find_next("td")
-                if td:
-                    data["industry_per"] = td.get_text().strip().replace('배', '')
-
-        url_frgn = f"https://finance.naver.com/item/frgn.naver?code={code}"
-        res_frgn = session.get(url_frgn, headers=headers, timeout=5)
-        soup_frgn = BeautifulSoup(res_frgn.content.decode('euc-kr', 'ignore'), "html.parser")
-
+    # 4. [우선] 네이버 모바일 JSON API: 기관/외국인 수급 (최근 5일/20일)
+    try:
+        t_res = session.get(f"https://m.stock.naver.com/api/stock/{code}/trend?pageSize=20&page=1", headers=m_headers, timeout=5).json()
+        trend_rows = t_res if isinstance(t_res, list) else (t_res.get("datas") or t_res.get("dealTrendInfos") or [])
         inst_sum_5, fore_sum_5, inst_sum_20, fore_sum_20, count = 0, 0, 0, 0, 0
-        for tr in soup_frgn.find_all("tr", {"onmouseover": "mouseOver(this)"}):
-            if count >= 20:
-                break
-            tds = tr.find_all("td")
-            if len(tds) >= 7:
-                try:
-                    i_vol = int(tds[5].get_text().strip().replace(',', '') or 0)
-                    f_vol = int(tds[6].get_text().strip().replace(',', '') or 0)
-                    if count < 5:
-                        inst_sum_5 += i_vol
-                        fore_sum_5 += f_vol
-                    inst_sum_20 += i_vol
-                    fore_sum_20 += f_vol
-                    count += 1
-                except Exception:
-                    pass
+        for row in trend_rows[:20]:
+            i_v = parse_num(row.get("organPureBuyQuant"))
+            f_v = parse_num(row.get("foreignerPureBuyQuant"))
+            if i_v is None and f_v is None:
+                continue
+            i_int = int(i_v or 0)
+            f_int = int(f_v or 0)
+            if count < 5:
+                inst_sum_5 += i_int
+                fore_sum_5 += f_int
+            inst_sum_20 += i_int
+            fore_sum_20 += f_int
+            count += 1
         if count > 0:
             data["supply_demand"] = f"[수급 동향] 최근 5일(기관 {inst_sum_5:+,}주 / 외인 {fore_sum_5:+,}주) | 최근 20일(기관 {inst_sum_20:+,}주 / 외인 {fore_sum_20:+,}주)"
     except Exception:
         pass
 
-    # 2. 폴백: EPS 또는 BPS가 누락된 경우 네이버 모바일 JSON API로 보완
-    if data["eps"] is None or data["bps"] is None or data["per"] == "-":
+    # 5. [보완/폴백] 동일업종 PER·업종명 또는 누락 항목만 PC 네이버 금융에서 보완
+    if data["industry_per"] == "-" or data["industry_name"] == "분류 안됨" or data["eps"] is None or data["bps"] is None:
         try:
-            m_headers = {'User-Agent': headers['User-Agent'], 'Referer': 'https://m.stock.naver.com/'}
-            m_res = session.get(f"https://m.stock.naver.com/api/stock/{code}/integration", headers=m_headers, timeout=5).json()
-            for info in m_res.get("totalInfos", []):
-                key = info.get("code", "")
-                val = info.get("value", "")
-                if key == "eps" and data["eps"] is None:
-                    data["eps"] = parse_num(val)
-                elif key == "bps" and data["bps"] is None:
-                    data["bps"] = parse_num(val)
-                elif key == "per" and data["per"] == "-":
-                    data["per"] = str(val).replace("배", "").strip()
-                elif key == "pbr" and data["pbr"] == "-":
-                    data["pbr"] = str(val).replace("배", "").strip()
-                elif key == "cnsEps" and data["forward_eps_e"] is None:
-                    if (v := parse_num(val)) is not None:
-                        data["forward_eps_e"] = v
-                        data["consensus_source"] = "Forward Estimate (Mobile API)"
+            url = f"https://finance.naver.com/item/main.naver?code={code}"
+            res = session.get(url, headers=pc_headers, timeout=5)
+            soup = BeautifulSoup(res.content.decode('euc-kr', 'ignore'), "html.parser")
+
+            if data["industry_name"] == "분류 안됨":
+                trade_compare = soup.find("div", class_="trade_compare")
+                if trade_compare:
+                    th_tags = trade_compare.find_all("th", scope="col")
+                    if th_tags and th_tags[0].find("a"):
+                        data["industry_name"] = th_tags[0].find("a").get_text().strip()
+
+            if data["industry_per"] == "-":
+                for th in soup.find_all("th"):
+                    if "동일업종 PER" in th.get_text():
+                        td = th.find_next("td")
+                        if td:
+                            data["industry_per"] = td.get_text().strip().replace('배', '')
+                            break
+
+            if data["eps"] is None and (eps_elem := soup.find(id="_eps")):
+                data["eps"] = parse_num(eps_elem.get_text())
+            if data["per"] == "-" and (per_elem := soup.find(id="_per")):
+                data["per"] = per_elem.get_text().strip()
         except Exception:
             pass
 
