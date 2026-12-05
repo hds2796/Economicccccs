@@ -698,19 +698,18 @@ def get_advanced_fundamental_data(code):
             data["quarter_trend"] = "모바일 분기실적 JSON 파싱 완료"
             for r_title, vals in q_parsed.items():
                 act = vals["actual"]
-                if "매출액" in r_title and act:
+                if r_title == "매출액" and act:
                     data["sales_history"] = act[-3:]
-                elif r_title.startswith("영업이익") and act:
+                elif r_title == "영업이익" and act:
                     data["op_history"] = act[-3:]
-                elif "EPS" in r_title:
-                    if act:
-                        data["eps_history"] = act[-3:]
-                        if data["eps"] is None:
-                            data["eps"] = act[-1]
+                elif "EPS" in r_title and act:
+                    data["eps_history"] = act[-3:]
+                    if data["eps"] is None:
+                        data["eps"] = act[-1]
                 elif "BPS" in r_title and act:
                     if data["bps"] is None:
                         data["bps"] = act[-1]
-                elif "ROE" in r_title and act:
+                elif r_title == "ROE" and act:
                     data["roe_history"] = act[-3:]
     except Exception:
         pass
@@ -1470,7 +1469,9 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
         f"{broker_log_str}"
     )
 
-    eps_str = f"{eps_val:,}원" if eps_val is not None else "데이터 누락"
+    raw_eps = fund.get('eps')
+    raw_eps_str = f"{raw_eps:,}원" if raw_eps is not None else "데이터 누락"
+    norm_eps_note = f" (시클리컬 4년 중앙값 정상화 EPS: {eps_val:,}원)" if normalized_eps_applied and eps_val is not None else ""
     bps_str = f"{bps_val:,}원" if bps_val is not None else "데이터 누락"
 
     tech_data_str = f"[{name} ({ticker})]\n"
@@ -1478,7 +1479,7 @@ def process_single_ticker(ticker, investment_horizon, user_k, is_discovery_mode=
         tech_data_str += f"- 차트/리스크: 현재가 {tech['current']:,.0f} | Beta {beta:.2f} | 20일선 {tech['ma20']:,.0f} | 60일선 {tech['ma60']:,.0f} | MACD {tech['macd']:,.2f} | 변동성(20/60/250일): {daily_vol_20*100:.1f}%/{daily_vol_60*100:.1f}%/{daily_vol_250*100:.1f}%\n"
 
     fund_str = f"- 업종명: {industry_name} (시클리컬 여부: {'예' if is_cyclical else '아니오'})\n"
-    fund_str += f"- 재무 비율: PER {fund.get('per', '-')} (업종PER {fund.get('industry_per', '-')}) | PBR {fund.get('pbr', '-')} | EPS {eps_str} | BPS {bps_str}\n"
+    fund_str += f"- 재무 비율: PER {fund.get('per', '-')} (업종PER {fund.get('industry_per', '-')}) | PBR {fund.get('pbr', '-')} | TTM EPS {raw_eps_str}{norm_eps_note} | BPS {bps_str}\n"
     fund_str += f"- 분기 실적 추세: 매출액(억원) {fund.get('sales_history', [])} | 영업이익(억원) {fund.get('op_history', [])} | 단일분기 EPS(원) {fund.get('eps_history', [])} | ROE(%, 4분기 누적/연환산) {fund.get('roe_history', [])}\n"
     fund_str += f"- {fund.get('supply_demand', '수급 정보 없음')}\n"
 
