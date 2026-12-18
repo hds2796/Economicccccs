@@ -582,6 +582,7 @@ def dedupe_news(news_list):
 
 
 
+@st.cache_data(ttl=1800)
 def fetch_cached_global_data():
     try:
         info = json.loads(config.GOOGLE_SERVICE_ACCOUNT_JSON)
