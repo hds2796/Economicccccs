@@ -8,6 +8,7 @@ import time
 import pandas as pd
 import numpy as np
 import urllib.request
+import urllib.error
 import urllib.parse
 import os
 import io
@@ -116,6 +117,9 @@ API_GATEWAY_REALTIME_URL = st.secrets.get("API_GATEWAY_REALTIME_URL", "")
 NAVER_CLIENT_ID = st.secrets.get("NAVER_CLIENT_ID", "")
 NAVER_CLIENT_SECRET = st.secrets.get("NAVER_CLIENT_SECRET", "")
 DART_API_KEY = st.secrets.get("DART_API_KEY", "")
+NOTION_TOKEN = (st.secrets.get("NOTION_TOKEN", "") or st.secrets.get("NOTION_API_KEY", "") or "").strip()
+NOTION_TRADING_DB_ID = (st.secrets.get("NOTION_TRADING_DB_ID", "") or "43a9b887-52e2-81af-bb9b-eb80e5fb9721").strip()
+NOTION_VERSION = "2022-06-28"
 
 # =======================================================
 # 데이터베이스 초기화
@@ -1694,9 +1698,159 @@ with col_title:
 st.divider()
 
 # =======================================================
+# [Tab 7] 매매일지 & AI 복기 — 상수 및 헬퍼
+# =======================================================
+T7_TRADE_TYPES = ["매수", "익절", "손절", "부분 매도", "비중 확대"]
+T7_MY_OPINIONS = ["매수/보유", "관망", "비중축소/매도"]
+T7_AI_OPINIONS = ["적극매수/비중확대", "유지/관망", "비중축소/매도"]
+T7_MATCH_LABELS = ["일치", "괴리 (AI 판단 승)", "괴리 (내 판단 승)", "괴리 (검증 중)"]
+
+@st.cache_resource
+def ensure_trade_journal_table():
+    """노션 저장 이력(로컬 로그) 테이블 보장"""
+    try:
+        local_conn = sqlite3.connect('market_analysis.db', check_same_thread=False, timeout=30)
+        local_c = local_conn.cursor()
+        local_c.execute('''CREATE TABLE IF NOT EXISTS trade_journal (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, stock_name TEXT, ticker TEXT,
+            trade_date TEXT, trade_type TEXT, entry_price REAL, exit_price REAL, qty REAL,
+            ret_pct REAL, pnl REAL, my_opinion TEXT, ai_opinion TEXT, match_label TEXT,
+            notion_url TEXT, saved_at TEXT)''')
+        local_conn.commit()
+        local_conn.close()
+    except Exception:
+        pass
+
+def _notion_rt(text, chunk=1800, max_items=90):
+    """Notion rich_text 배열 생성 — 항목당 2,000자 제한을 넘지 않게 안전 분할(내용 손실 없이)"""
+    s = str(text or "").strip()
+    if not s:
+        return []
+    parts = [s[i:i + chunk] for i in range(0, len(s), chunk)][:max_items]
+    if len(s) > chunk * max_items:
+        parts[-1] = parts[-1][:-3] + "..."
+    return [{"type": "text", "text": {"content": p}} for p in parts]
+
+def _notion_block_heading(text, level=2):
+    key = "heading_" + str(level)
+    return {"object": "block", "type": key, key: {"rich_text": _notion_rt(text)}}
+
+def _notion_block_bullet(text):
+    return {"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": _notion_rt(text)}}
+
+def _notion_block_paragraph(text):
+    return {"object": "block", "type": "paragraph", "paragraph": {"rich_text": _notion_rt(text)}}
+
+def create_notion_trade_page(token, properties, children):
+    """Notion REST API로 매매일지 한 건 생성 → (page_url, page_id, error)"""
+    payload = {
+        "parent": {"database_id": NOTION_TRADING_DB_ID},
+        "properties": properties,
+        "children": children[:100],
+    }
+    req = urllib.request.Request(
+        "https://api.notion.com/v1/pages",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+            "Notion-Version": NOTION_VERSION,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        return res.get("url", ""), res.get("id", ""), None
+    except urllib.error.HTTPError as he:
+        detail = ""
+        try:
+            err = json.loads(he.read().decode("utf-8"))
+            detail = str(err.get("code", "")) + " - " + str(err.get("message", ""))
+        except Exception:
+            detail = str(he)
+        return "", "", "HTTP " + str(he.code) + ": " + detail
+    except Exception as ex:
+        return "", "", str(ex)
+
+def parse_json_object(raw_text):
+    """모델 응답에서 첫 JSON 객체만 안전하게 추출"""
+    cleaned = re.sub(r'```(?:json)?', '', raw_text or '').replace('```', '').strip()
+    start, end = cleaned.find('{'), cleaned.rfind('}')
+    if start != -1 and end > start:
+        for candidate in (cleaned[start:end + 1], cleaned[start:end + 1].replace("\n", " ")):
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                continue
+    return None
+
+def opinion_bucket(opinion_text):
+    """내 의견·AI 의견을 매수/중립/축소 3구간으로 묶어 일치 여부 판정"""
+    v = str(opinion_text or "").replace(" ", "")
+    if any(k in v for k in ("관망", "유지")):
+        return "hold"
+    if any(k in v for k in ("축소", "매도", "손절")):
+        return "sell"
+    if any(k in v for k in ("매수", "확대")):
+        return "buy"
+    return "hold"
+
+def _first_opinion_token(opinion_text):
+    """'[추가매수 / 유지 / 비중축소 / 손절]'처럼 선택지 목록이 통째로 들어온 경우 첫 항목만 취함"""
+    raw = str(opinion_text or "").strip().strip("[]")
+    if not raw:
+        return ""
+    first = re.split(r"[/,|]", raw)[0].strip().strip("[]")
+    return first or raw
+
+def map_report_opinion_to_trade(opinion_text):
+    """관심종목 진단 리포트의 '투자의견' 문구를 매매일지 3구간으로 매핑"""
+    v = _first_opinion_token(opinion_text).replace(" ", "")
+    if not v:
+        return ""
+    if any(k in v for k in ("관망", "보류", "중립")):
+        return "유지/관망"
+    if any(k in v for k in ("축소", "매도", "손절")):
+        return "비중축소/매도"
+    if any(k in v for k in ("매수", "확대")):
+        return "적극매수/비중확대"
+    return "유지/관망"
+
+def extract_ai_reason_from_report(report_text, tp_s=None, tp_m=None, tp_l=None, sl_s=None, sl_m=None, sl_l=None, sys_conf=None, reasons_str=""):
+    """관심종목 진단 리포트에서 AI 의견·핵심 근거·목표가/손절선을 뽑아 매매일지용 AI 이유 문장으로 정리"""
+    if not report_text:
+        return ""
+    clean = str(report_text).replace('*', '')
+    lines = []
+    op_match = re.search(r'투자의견:\s*\[?([^\]\n]+)\]?', clean)
+    if op_match:
+        lines.append("AI 투자의견: " + _first_opinion_token(op_match.group(1)))
+    sum_match = re.search(r'한\s*줄\s*요약:\s*(.+)', clean)
+    if sum_match:
+        lines.append("핵심 근거: " + sum_match.group(1).strip())
+    quad_match = re.search(r'4분면 및 3x3 진단:\s*(.+)', clean)
+    if quad_match:
+        lines.append("국면 진단: " + quad_match.group(1).strip())
+    band = []
+    if tp_m:
+        band.append("중기 목표가 " + f"{tp_m:,.0f}원")
+    if sl_m:
+        band.append("중기 손절선 " + f"{sl_m:,.0f}원")
+    if band:
+        lines.append("시스템 밴드: " + " / ".join(band))
+    if sys_conf is not None and sys_conf > 0:
+        lines.append(f"파이썬 산출 시스템 신뢰도: {sys_conf}%" + (" (감점 사유: " + str(reasons_str) + ")" if reasons_str else ""))
+    if not lines:
+        lines.append(clean.strip()[:600])
+    return "\n".join(lines)
+
+# =======================================================
 # 각 탭별 기능
 # =======================================================
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["실시간 브리핑", "핵심 경제", "섹터 뉴스", "종목 발굴", "관심종목 진단", "스크랩북"])
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(["실시간 브리핑", "핵심 경제", "섹터 뉴스", "종목 발굴", "관심종목 진단", "스크랩북", "📔 매매일지 & AI 복기"])
 
 with tab1:
     st.subheader("실시간 시황 브리핑")
@@ -2648,3 +2802,317 @@ with tab6:
                         st.rerun()
     else:
         st.info("저장된 분석 리포트가 없습니다.")
+
+# =======================================================
+# Tab 7: 매매일지 & AI 의견 괴리 복기
+# =======================================================
+with tab7:
+    st.subheader("📔 매매일지 & AI 의견 괴리 복기")
+    st.caption("내 매매 기록을 논리적인 문장으로 정리하고, AI 진단과 내 판단이 갈린 지점을 복기해 노션 매매일지에 쌓아 둡니다.")
+
+    ensure_trade_journal_table()
+
+    c.execute(
+        "SELECT stock_name, ticker, is_owned, avg_price, quantity, report_text, tp_s, tp_m, tp_l, sl_s, sl_m, sl_l, system_confidence, reasons_str "
+        "FROM portfolio WHERE user_id = ? ORDER BY id DESC",
+        (current_user,),
+    )
+    t7_rows = c.fetchall()
+    t7_label_map = {}
+    t7_labels = ["직접 입력 (새 기록)"]
+    for row in t7_rows:
+        row_code = re.sub(r"\D", "", row[1] or "")
+        lbl = str(row[0]) + (f" ({row_code})" if row_code else "")
+        if lbl in t7_label_map:
+            continue
+        t7_label_map[lbl] = row
+        t7_labels.append(lbl)
+
+    st.markdown("##### 1️⃣ 종목 선택 및 매매 정보")
+    t7_pick = st.selectbox(
+        "관심종목 진단에서 종목·AI 의견 불러오기",
+        t7_labels,
+        key="t7_pick",
+        help="'관심종목 진단' 탭에서 진단을 실행해 둔 종목이면 AI 투자의견과 근거가 자동으로 채워집니다.",
+    )
+
+    t7_defaults = {
+        "t7_stock_name": "",
+        "t7_stock_code": "",
+        "t7_avg_price": 0.0,
+        "t7_exit_price": 0.0,
+        "t7_qty": 0,
+        "t7_my_reason_raw": "",
+        "t7_ai_reason_raw": "",
+        "t7_refined_my": "",
+        "t7_refined_ai": "",
+        "t7_divergence": "",
+        "t7_my_opinion": T7_MY_OPINIONS[0],
+        "t7_ai_opinion": T7_AI_OPINIONS[1],
+        "t7_trade_type": T7_TRADE_TYPES[0],
+    }
+    for _k, _v in t7_defaults.items():
+        if _k not in st.session_state:
+            st.session_state[_k] = _v
+
+    if t7_pick != t7_labels[0] and st.session_state.get("t7_loaded_pick") != t7_pick:
+        _row = t7_label_map[t7_pick]
+        _row_code = re.sub(r"\D", "", _row[1] or "")
+        st.session_state["t7_stock_name"] = str(_row[0] or "")
+        st.session_state["t7_stock_code"] = _row_code
+        if _row[2] and _row[3]:
+            st.session_state["t7_avg_price"] = float(_row[3])
+        if _row[2] and _row[4]:
+            st.session_state["t7_qty"] = int(_row[4])
+        st.session_state["t7_ai_reason_raw"] = extract_ai_reason_from_report(
+            _row[5], _row[6], _row[7], _row[8], _row[9], _row[10], _row[11], _row[12], _row[13]
+        )
+        _mapped_op = map_report_opinion_to_trade(_row[5]) if _row[5] else ""
+        if _mapped_op in T7_AI_OPINIONS:
+            st.session_state["t7_ai_opinion"] = _mapped_op
+        st.session_state["t7_loaded_pick"] = t7_pick
+
+    fc1, fc2, fc3 = st.columns([2.2, 1.3, 1.3])
+    with fc1:
+        stock_name = st.text_input("종목명", key="t7_stock_name", placeholder="예: 우리금융지주")
+    with fc2:
+        stock_code = st.text_input("종목코드 (선택)", key="t7_stock_code", placeholder="316140")
+    with fc3:
+        trade_date = st.date_input("거래일", key="t7_trade_date")
+
+    tc1, tc2 = st.columns([1.2, 3.8])
+    with tc1:
+        trade_type = st.selectbox("매매 구분", T7_TRADE_TYPES, key="t7_trade_type")
+
+    pr1, pr2, pr3 = st.columns(3)
+    with pr1:
+        avg_price = st.number_input("진입 평단 (원)", key="t7_avg_price", min_value=0.0, step=100.0, format="%.2f")
+    with pr2:
+        exit_price = st.number_input("청산/체결 단가 (원)", key="t7_exit_price", min_value=0.0, step=100.0, format="%.2f")
+    with pr3:
+        qty = st.number_input("수량 (주)", key="t7_qty", min_value=0, step=1)
+
+    calc_pct = ((float(exit_price) - float(avg_price)) / float(avg_price) * 100.0) if float(avg_price) > 0 else 0.0
+    calc_pnl = (float(exit_price) - float(avg_price)) * float(qty) if float(avg_price) > 0 else 0.0
+
+    manual_math = st.checkbox("수익률·실현 손익 직접 입력 (자동 계산값 덮어쓰기)", value=False, key="t7_manual_math")
+    if manual_math:
+        om1, om2 = st.columns(2)
+        with om1:
+            ret_pct = st.number_input("수익률 (%)", key="t7_ret_pct", step=0.1, format="%.2f")
+        with om2:
+            pnl = st.number_input("실현 손익 (원)", key="t7_pnl", step=1000.0, format="%.0f")
+    else:
+        st.session_state["t7_ret_pct"] = round(calc_pct, 2)
+        st.session_state["t7_pnl"] = round(calc_pnl, 0)
+        ret_pct, pnl = round(calc_pct, 2), round(calc_pnl, 0)
+        mm1, mm2 = st.columns(2)
+        mm1.metric("수익률 (자동 계산)", f"{calc_pct:+.2f}%")
+        mm2.metric("실현 손익 (자동 계산)", f"{calc_pnl:+,.0f}원")
+
+    st.divider()
+    st.markdown("##### 2️⃣ 내 판단 vs AI 판단")
+    oc1, oc2 = st.columns(2)
+    with oc1:
+        my_opinion = st.selectbox("내 의견", T7_MY_OPINIONS, key="t7_my_opinion")
+    with oc2:
+        ai_opinion = st.selectbox("AI 의견", T7_AI_OPINIONS, key="t7_ai_opinion")
+
+    my_reason_raw = st.text_area(
+        "내 매매 이유 (대충 메모해도 됩니다)",
+        key="t7_my_reason_raw",
+        height=110,
+        placeholder="예: 실적이 계속 좋아지고 배당도 나오는데 주가가 안 올라서 추가로 담음",
+    )
+    ai_reason_raw = st.text_area(
+        "AI 제시 매매 이유 (관심종목 진단에서 자동 연동, 직접 수정 가능)",
+        key="t7_ai_reason_raw",
+        height=150,
+    )
+
+    auto_match_label = "일치" if opinion_bucket(my_opinion) == opinion_bucket(ai_opinion) else "괴리 (검증 중)"
+    auto_match = st.checkbox("의견 일치 여부 자동 판정", value=True, key="t7_match_auto")
+    if auto_match and st.session_state.get("t7_match_label") != auto_match_label:
+        st.session_state["t7_match_label"] = auto_match_label
+    if "t7_match_label" not in st.session_state:
+        st.session_state["t7_match_label"] = auto_match_label
+    match_label = st.selectbox("의견 일치 여부", T7_MATCH_LABELS, key="t7_match_label")
+
+    st.divider()
+    st.markdown("##### 3️⃣ AI 정리 & 괴리 분석")
+    col_ai_btn, col_ai_note = st.columns([2.4, 7.6])
+    with col_ai_btn:
+        refine_clicked = st.button("🤖 AI 다듬기 & 괴리 분석 생성", key="t7_ai_refine", type="primary", use_container_width=True)
+    with col_ai_note:
+        st.caption(f"모델: `{FAST_MODEL_NAME}` · 내 메모를 리포트 수준 문장으로 다듬고, 괴리·손익 원인을 냉철하게 사후 분석합니다.")
+
+    if refine_clicked:
+        if not (my_reason_raw.strip() or ai_reason_raw.strip()):
+            st.warning("내 매매 이유나 AI 제시 매매 이유 중 최소 하나는 적어 주세요.")
+        else:
+            refine_prompt = (
+                "당신은 기관 리서치팀의 시니어 애널리스트입니다. 아래 개인 투자자의 매매 기록을 포트폴리오 리포트에 그대로 실어도 손색없는 문장으로 정리하고, AI 판단과의 괴리를 냉철하게 사후 분석하십시오.\n\n"
+                "[매매 기록]\n"
+                f"- 종목: {stock_name or '미기재'} ({stock_code or '코드 미기재'})\n"
+                f"- 거래일: {trade_date}\n"
+                f"- 매매 구분: {trade_type}\n"
+                f"- 진입 평단: {float(avg_price):,.2f}원 / 청산·체결 단가: {float(exit_price):,.2f}원 / 수량: {int(qty):,}주\n"
+                f"- 수익률: {float(ret_pct):+.2f}% / 실현 손익: {float(pnl):+,.0f}원\n"
+                f"- 내 의견: {my_opinion} / AI 의견: {ai_opinion} / 의견 일치 여부: {match_label}\n"
+                f"- 내 매매 이유(원본 메모): {my_reason_raw or '(미기재)'}\n"
+                f"- AI 제시 매매 이유(원본): {ai_reason_raw or '(미기재)'}\n\n"
+                "[작성 지침]\n"
+                "1. refined_my_reason: 내 메모의 의도와 사실관계를 그대로 살려 3~5문장의 논리적이고 객관적인 매매 근거로 정리하십시오. 없는 사실은 절대 만들어내지 마십시오.\n"
+                "2. refined_ai_reason: AI 근거를 퀀트(모멘텀·밸류에이션)·펀더멘털·수급 축으로 나누어 3~4문장으로 요약하십시오.\n"
+                "3. divergence_analysis: 내 의견과 AI 의견이 갈렸거나 손익이 발생한 원인을 추세/밸류에이션/수급/타이밍/심리 중 해당 축으로 진단하고, 사후적으로 누구의 판단이 옳았는지, 다음 매매에서 지킬 실행 규칙 2~3가지를 냉철하게 쓰십시오. 위로나 칭찬은 금지하며 5~8문장으로 작성하십시오.\n"
+                "4. 출력은 반드시 아래 JSON 객체 하나만, 다른 설명 없이:\n"
+                '{"refined_my_reason": "...", "refined_ai_reason": "...", "divergence_analysis": "..."}'
+            )
+            with st.spinner(f"{FAST_MODEL_NAME} 모델로 매매 이유 정리 및 괴리 분석 중..."):
+                raw_res = call_gemini_with_fallback(refine_prompt, model=FAST_MODEL_NAME)
+
+            if raw_res.startswith("최종 실패") or raw_res.startswith("API 호출 대기 시간 초과"):
+                st.session_state["t7_ai_notice"] = "❌ AI 호출 실패: " + raw_res[:300]
+            else:
+                parsed_res = parse_json_object(raw_res)
+                if parsed_res and any(parsed_res.get(k) for k in ("refined_my_reason", "refined_ai_reason", "divergence_analysis")):
+                    st.session_state["t7_refined_my"] = str(parsed_res.get("refined_my_reason") or my_reason_raw)
+                    st.session_state["t7_refined_ai"] = str(parsed_res.get("refined_ai_reason") or ai_reason_raw)
+                    st.session_state["t7_divergence"] = str(parsed_res.get("divergence_analysis") or "")
+                    st.session_state["t7_ai_notice"] = "✅ AI 정리·분석을 생성했습니다. 아래에서 직접 고친 뒤 노션에 저장하세요."
+                else:
+                    st.session_state["t7_refined_my"] = my_reason_raw
+                    st.session_state["t7_refined_ai"] = ai_reason_raw
+                    st.session_state["t7_divergence"] = raw_res
+                    st.session_state["t7_ai_notice"] = "⚠️ 구조화(JSON) 파싱에 실패해 모델 원문을 '괴리·손익 사후 분석'에 넣었습니다. 필요하면 직접 다듬어 주세요."
+
+    if st.session_state.get("t7_ai_notice"):
+        st.info(st.session_state["t7_ai_notice"])
+
+    st.markdown("##### ✍️ 저장 전 검토 (자유롭게 수정)")
+    refined_my = st.text_area("다듬어진 내 매매 이유", key="t7_refined_my", height=130, placeholder="🤖 버튼을 누르면 여기에 정리된 문장이 채워집니다.")
+    refined_ai = st.text_area("다듬어진 AI 제시 매매 이유", key="t7_refined_ai", height=130)
+    divergence = st.text_area("괴리·손익 사후 분석", key="t7_divergence", height=210)
+
+    st.divider()
+    st.markdown("##### 4️⃣ 노션 매매일지 저장")
+
+    manual_token_val = ""
+    if not NOTION_TOKEN:
+        with st.expander("🔐 노션 연동 1회 설정 (NOTION_TOKEN이 없습니다)", expanded=True):
+            st.markdown(
+                "1. [notion.so/my-integrations](https://www.notion.so/my-integrations) → **New integration** → 이름(예: 매매일지) → Internal → 저장\n"
+                "2. 생성된 **Internal Integration Secret**(`ntn_...` 또는 `secret_...`) 복사\n"
+                "3. 노션의 `📊 매매일지 & AI 의견 괴리 복기` 데이터베이스에서 우측 상단 `⋯` → **Connections** → 방금 만든 통합 추가\n"
+                "4. Streamlit Cloud → 이 앱 → `Settings` → `Secrets`에 아래 두 줄을 추가하고 저장(앱이 자동 재시작됩니다)"
+            )
+            st.code(
+                'NOTION_TOKEN = "ntn_여기에_복사한_토큰"\nNOTION_TRADING_DB_ID = "43a9b887-52e2-81af-bb9b-eb80e5fb9721"',
+                language="toml",
+            )
+            manual_token_val = st.text_input(
+                "지금 바로 테스트하려면 토큰을 임시로 붙여넣기 (이 브라우저 세션에만 유지)",
+                type="password",
+                key="t7_manual_token",
+            )
+
+    active_token = (NOTION_TOKEN or (manual_token_val or "").strip()).strip()
+    if active_token:
+        st.caption(f"대상 노션 DB: `{NOTION_TRADING_DB_ID}` · 매매일지 & AI 의견 괴리 복기")
+    else:
+        st.caption("⚠️ 토큰이 없어 노션 저장이 비활성 상태입니다. 위 설정 안내를 따라 주세요.")
+
+    if st.button("📤 노션 매매일지에 자동 저장", key="t7_notion_save", type="primary"):
+        final_name = (stock_name or "").strip()
+        final_code = re.sub(r"\D", "", stock_code or "")
+        if not active_token:
+            st.error("❌ 노션 토큰(NOTION_TOKEN)이 설정되지 않았습니다. 위 설정 안내를 따라 주세요.")
+        elif not final_name:
+            st.error("❌ 종목명을 입력해 주세요.")
+        else:
+            if not final_code:
+                looked_code, _looked_name = search_stock_code(final_name)
+                final_code = re.sub(r"\D", "", looked_code or "")
+            title_txt = final_name + (" (" + final_code + ")" if final_code else "")
+            final_my_reason = (refined_my or "").strip() or (my_reason_raw or "").strip()
+            final_ai_reason = (refined_ai or "").strip() or (ai_reason_raw or "").strip()
+
+            notion_props = {
+                "종목명 (코드)": {"title": _notion_rt(title_txt)},
+                "거래일": {"date": {"start": trade_date.isoformat()}},
+                "매매 구분": {"select": {"name": trade_type}},
+                "체결 단가(원)": {"number": float(exit_price)},
+                "수량(주)": {"number": float(qty)},
+                "수익률(%)": {"number": round(float(ret_pct), 2)},
+                "실현 손익(원)": {"number": round(float(pnl), 0)},
+                "내 의견": {"select": {"name": my_opinion}},
+                "AI 의견": {"select": {"name": ai_opinion}},
+                "의견 일치 여부": {"select": {"name": match_label}},
+                "내 매매 이유": {"rich_text": _notion_rt(final_my_reason)},
+                "AI 제시 매매 이유": {"rich_text": _notion_rt(final_ai_reason)},
+                "괴리·손익 사후 분석": {"rich_text": _notion_rt(divergence)},
+            }
+
+            notion_children = [
+                _notion_block_heading(title_txt + " 매매 기록", 2),
+                _notion_block_bullet(f"진입 평단: {float(avg_price):,.0f}원"),
+                _notion_block_bullet(f"청산·체결 단가: {float(exit_price):,.0f}원"),
+                _notion_block_bullet(f"수량: {int(qty):,}주"),
+                _notion_block_bullet(f"수익률: {float(ret_pct):+.2f}%"),
+                _notion_block_bullet(f"실현 손익: {float(pnl):+,.0f}원"),
+                _notion_block_bullet(f"의견: 내 판단 '{my_opinion}' vs AI '{ai_opinion}' → {match_label}"),
+            ]
+            if (divergence or "").strip():
+                notion_children.append(_notion_block_heading("괴리·손익 사후 분석 요약", 3))
+                notion_children.append(_notion_block_paragraph(divergence))
+
+            with st.spinner("노션 매매일지에 저장 중..."):
+                page_url, page_id, page_err = create_notion_trade_page(active_token, notion_props, notion_children)
+
+            if page_err:
+                st.error("❌ 노션 저장 실패: " + page_err)
+                if "401" in page_err or "unauthorized" in page_err.lower():
+                    st.caption("토큰이 만료·오타이거나 통합이 이 데이터베이스에 연결되지 않았을 수 있습니다. 'Connections'에 통합을 추가했는지 확인해 주세요.")
+                elif "404" in page_err:
+                    st.caption("데이터베이스 ID를 찾지 못했습니다. NOTION_TRADING_DB_ID 값과 통합 연결 여부를 확인해 주세요.")
+                elif "400" in page_err:
+                    st.caption("속성명·타입이 데이터베이스 스키마와 다를 수 있습니다. 속성명을 그대로 두었는지 확인해 주세요.")
+            else:
+                st.success("✅ 노션 매매일지에 저장했습니다.")
+                st.markdown(f"**🔗 [노션 페이지 열기]({page_url})**")
+                st.code(page_url, language=None)
+                try:
+                    with db_write_lock:
+                        c.execute(
+                            "INSERT INTO trade_journal (user_id, stock_name, ticker, trade_date, trade_type, entry_price, exit_price, qty, ret_pct, pnl, my_opinion, ai_opinion, match_label, notion_url, saved_at) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (
+                                current_user, title_txt, final_code, trade_date.isoformat(), trade_type,
+                                float(avg_price), float(exit_price), float(qty), float(ret_pct), float(pnl),
+                                my_opinion, ai_opinion, match_label, page_url, now_kst().strftime("%Y-%m-%d %H:%M"),
+                            ),
+                        )
+                        conn.commit()
+                except Exception as log_ex:
+                    st.caption(f"(로컬 이력 기록은 실패했습니다: {log_ex})")
+
+    with st.expander("📚 최근 노션 저장 기록 (이 앱 기준 최근 10건)", expanded=False):
+        try:
+            c.execute(
+                "SELECT stock_name, trade_date, trade_type, ret_pct, pnl, notion_url, saved_at FROM trade_journal WHERE user_id = ? ORDER BY id DESC LIMIT 10",
+                (current_user,),
+            )
+            t7_logs = c.fetchall()
+        except Exception:
+            t7_logs = []
+        if not t7_logs:
+            st.caption("아직 저장 기록이 없습니다.")
+        else:
+            for lg in t7_logs:
+                sm, sd, stype, sret, spnl, surl, sat = lg
+                ret_txt = f"{float(sret):+.2f}%" if sret is not None else "-"
+                pnl_txt = f"{float(spnl):+,.0f}원" if spnl is not None else "-"
+                if surl:
+                    st.markdown(f"- [{sm} · {sd} · {stype}]({surl}) — 수익률 {ret_txt} · 손익 {pnl_txt}")
+                else:
+                    st.markdown(f"- {sm} · {sd} · {stype} — 수익률 {ret_txt} · 손익 {pnl_txt}")
