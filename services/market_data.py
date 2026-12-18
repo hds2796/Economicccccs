@@ -231,6 +231,7 @@ def get_dart_filings(stock_code):
 
 
 
+@st.cache_data(ttl=600)
 def get_advanced_fundamental_data(code):
     data = {
         "per": "-", "pbr": "-", "eps": None, "bps": None, "industry_per": "-", "industry_name": "분류 안됨",
@@ -425,6 +426,7 @@ def get_advanced_fundamental_data(code):
 
 
 
+@st.cache_data(ttl=600)
 def get_technical_data(code):
     try:
         kospi_returns = get_kospi_returns()
@@ -492,6 +494,7 @@ def get_technical_data(code):
 
 
 
+@st.cache_data(ttl=600)
 def fetch_stock_news(query, display=5):
     if not NAVER_CLIENT_ID or not NAVER_CLIENT_SECRET:
         return []
@@ -509,6 +512,7 @@ def fetch_stock_news(query, display=5):
 
 
 
+@st.cache_data(ttl=86400, show_spinner=False)
 def search_stock_code(name):
     """종목명 → (종목코드, 매칭 종목명). 네이버 증권 자동완성 결과를 재사용하며 1일 캐시한다."""
     name = str(name or "").strip()
