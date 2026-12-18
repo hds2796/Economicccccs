@@ -96,6 +96,7 @@ hr{border-color:var(--p2s-line-soft); margin:1.1rem 0;}
 [data-testid="stTab"] p{font-size:.9rem; font-weight:650; color:var(--p2s-slate); margin:0;}
 [data-testid="stTab"]:hover{background:#EDF1F7;}
 [data-testid="stTab"]:hover p{color:var(--p2s-navy);}
+[data-testid="stTab"][data-selected="true"]{background:transparent;}
 [data-testid="stTab"][data-selected="true"] p{color:var(--p2s-navy); font-weight:750;}
 [data-testid="stTab"] .react-aria-SelectionIndicator{
   background:var(--p2s-navy); height:3px; border-radius:3px 3px 0 0;
@@ -137,6 +138,9 @@ button[data-baseweb="tab"][aria-selected="true"]{color:var(--p2s-navy);}
   transition:all .15s ease; padding:.42rem .9rem;
 }
 .stButton > button p{font-size:.86rem;}
+/* primary 버튼 라벨은 항상 흰색(본문 p 색상 규칙에 덮이지 않게) */
+.stButton > button[kind="primary"] p,
+[data-testid="stBaseButton-primary"] p{color:#fff!important;}
 .stButton > button[kind="secondary"], [data-testid="stBaseButton-secondary"]{
   background:#fff; color:#1B2A44; border:1px solid #DCE2EB;
 }
