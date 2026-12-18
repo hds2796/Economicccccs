@@ -1842,7 +1842,8 @@ def extract_ai_reason_from_report(report_text, tp_s=None, tp_m=None, tp_l=None, 
     if band:
         lines.append("시스템 밴드: " + " / ".join(band))
     if sys_conf is not None and sys_conf > 0:
-        lines.append(f"파이썬 산출 시스템 신뢰도: {sys_conf}%" + (" (감점 사유: " + str(reasons_str) + ")" if reasons_str else ""))
+        _reason_tail = (str(reasons_str)[:200] + "...") if reasons_str and len(str(reasons_str)) > 200 else str(reasons_str or "")
+        lines.append(f"파이썬 산출 시스템 신뢰도: {sys_conf}%" + (" (감점 사유: " + _reason_tail + ")" if _reason_tail else ""))
     if not lines:
         lines.append(clean.strip()[:600])
     return "\n".join(lines)
@@ -2850,6 +2851,7 @@ with tab7:
         "t7_my_opinion": T7_MY_OPINIONS[0],
         "t7_ai_opinion": T7_AI_OPINIONS[1],
         "t7_trade_type": T7_TRADE_TYPES[0],
+        "t7_trade_date": now_kst().date(),
     }
     for _k, _v in t7_defaults.items():
         if _k not in st.session_state:
@@ -2892,8 +2894,9 @@ with tab7:
     with pr3:
         qty = st.number_input("수량 (주)", key="t7_qty", min_value=0, step=1)
 
-    calc_pct = ((float(exit_price) - float(avg_price)) / float(avg_price) * 100.0) if float(avg_price) > 0 else 0.0
-    calc_pnl = (float(exit_price) - float(avg_price)) * float(qty) if float(avg_price) > 0 else 0.0
+    calc_ok = float(avg_price) > 0 and float(exit_price) > 0
+    calc_pct = ((float(exit_price) - float(avg_price)) / float(avg_price) * 100.0) if calc_ok else 0.0
+    calc_pnl = (float(exit_price) - float(avg_price)) * float(qty) if calc_ok else 0.0
 
     manual_math = st.checkbox("수익률·실현 손익 직접 입력 (자동 계산값 덮어쓰기)", value=False, key="t7_manual_math")
     if manual_math:
@@ -2909,6 +2912,8 @@ with tab7:
         mm1, mm2 = st.columns(2)
         mm1.metric("수익률 (자동 계산)", f"{calc_pct:+.2f}%")
         mm2.metric("실현 손익 (자동 계산)", f"{calc_pnl:+,.0f}원")
+        if not calc_ok:
+            st.caption("진입 평단과 체결 단가를 모두 넣어야 수익률·실현 손익이 계산됩니다. (단순 매수 기록이면 0으로 저장됩니다)")
 
     st.divider()
     st.markdown("##### 2️⃣ 내 판단 vs AI 판단")
