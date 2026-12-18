@@ -26,7 +26,7 @@ import streamlit.components.v1 as components
 # 설정, 모델 및 타임존
 # =======================================================
 MODEL_NAME = "gemini-4-neon"              # Tab 2, 4, 5 정밀 퀀트·리포트 분석
-FAST_MODEL_NAME = "gemini-4-hydrogen"     # Tab 1, 3 실시간 브리핑·섹터 분석
+FAST_MODEL_NAME = "gemini-helium"          # Tab 1, 3 실시간 브리핑·섹터 분석
 LITE_MODEL_NAME = "gemini-3.5-flash-lite" # 중간 뉴스/공시 요약 및 JSON 추출
 FALLBACK_MODEL_NAME = "gemini-3.8-flash"  # 장애 우회 폴백 모델
 PER_CAP_CEILING = 60.0
@@ -1712,7 +1712,7 @@ with tab1:
             news_str = "\n".join([f"- {n['title']}: {n.get('summary', '')}" for n in news_pool[:50]])
             with st.spinner("Lite 모델 압축 중..."):
                 lite_summary = call_gemini_lite_summary(f"다음 뉴스를 요약하라:\n\n{news_str}")
-            with st.spinner("Hydrogen 모델 분석 중..."):
+            with st.spinner("Helium 모델 분석 중..."):
                 briefing_prompt = (
                     f"[실시간 시장 지표]\n{json.dumps(g_data.get('market_status', {}), ensure_ascii=False)}\n\n"
                     f"[실시간 뉴스 요약]\n{lite_summary}\n\n"
@@ -1826,11 +1826,10 @@ with tab2:
     with btn_cols[1]:
         run_morning = st.button("🚀 당일 퀀트-모멘텀 통합 모닝 핫브리핑 가동", use_container_width=True, type="primary")
 
-    if run_morning:
-        if not analyst_universe:
-            st.error("람다 파일 시스템에서 리포트 유니버스 DB를 로드하지 못했습니다.")
-            st.stop()
+    if run_morning and not analyst_universe:
+        st.error("람다 파일 시스템에서 리포트 유니버스 DB를 로드하지 못했습니다.")
 
+    if run_morning and analyst_universe:
         with st.spinner("1단계: 시황 뉴스 심층 분석 및 매크로 국면 압축 중..."):
             all_news_text = "== 미국 증시/빅테크 ==\n" + "\n".join([f"- 제목: {n['title']}\n  내용: {n.get('summary', '')}" for n in us_news_pool[:15]])
             all_news_text += "\n== 국내 매크로/증시 ==\n" + "\n".join([f"- 제목: {n['title']}\n  내용: {n.get('summary', '')}" for n in eco_news_pool[:15]])
