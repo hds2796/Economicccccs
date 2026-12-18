@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+market_analysis.db
+.streamlit/secrets.toml
