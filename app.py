@@ -884,14 +884,23 @@ def fetch_stock_news(query, display=5):
     except Exception:
         return []
 
+@st.cache_data(ttl=86400, show_spinner=False)
 def search_stock_code(name):
+    """종목명 → (종목코드, 매칭 종목명). 네이버 증권 자동완성 결과를 재사용하며 1일 캐시한다."""
+    name = str(name or "").strip()
+    if not name:
+        return None, None
     try:
         url = f"https://m.stock.naver.com/front-api/search/autoComplete?query={requests.utils.quote(name)}&target=stock,index,marketindicator,coin,ipo"
         res = requests.get(url, timeout=5, headers={"User-Agent": "Mozilla/5.0"}).json()
         items = (res.get("result") or {}).get("items", [])
         stock_items = [i for i in items if i.get("typeName") in ("코스피", "코스닥")] or items
         if stock_items:
-            return stock_items[0].get("code"), stock_items[0].get("name")
+            def _norm(s):
+                return re.sub(r"\s+", "", str(s or "")).lower()
+            exact = [i for i in stock_items if _norm(i.get("name")) == _norm(name)]
+            pick = exact[0] if exact else stock_items[0]
+            return pick.get("code"), pick.get("name")
     except Exception:
         pass
     return None, None
@@ -2840,6 +2849,11 @@ with tab7:
     t7_defaults = {
         "t7_stock_name": "",
         "t7_stock_code": "",
+        "t7_auto_name": "",
+        "t7_auto_code": "",
+        "t7_auto_matched_name": "",
+        "t7_auto_lookup_failed": False,
+        "t7_code_manual": False,
         "t7_avg_price": 0.0,
         "t7_exit_price": 0.0,
         "t7_qty": 0,
@@ -2862,6 +2876,12 @@ with tab7:
         _row_code = re.sub(r"\D", "", _row[1] or "")
         st.session_state["t7_stock_name"] = str(_row[0] or "")
         st.session_state["t7_stock_code"] = _row_code
+        # 이미 코드가 있는 관심종목은 그 코드를 그대로 유지(자동 조회로 덮어쓰지 않음). 코드가 비어 있으면 자동 조회 대상.
+        st.session_state["t7_auto_name"] = str(_row[0] or "").strip() if _row_code else ""
+        st.session_state["t7_auto_code"] = _row_code
+        st.session_state["t7_auto_matched_name"] = str(_row[0] or "").strip() if _row_code else ""
+        st.session_state["t7_auto_lookup_failed"] = False
+        st.session_state["t7_code_manual"] = False
         if _row[2] and _row[3]:
             st.session_state["t7_avg_price"] = float(_row[3])
         if _row[2] and _row[4]:
@@ -2877,10 +2897,68 @@ with tab7:
     fc1, fc2, fc3 = st.columns([2.2, 1.3, 1.3])
     with fc1:
         stock_name = st.text_input("종목명", key="t7_stock_name", placeholder="예: 우리금융지주")
+
+    # ── 종목명 → 종목코드 자동 조회 ──
+    # 종목명이 바뀌었고 사용자가 종목코드를 직접 고친 적이 없으면 네이버 증권 자동완성(1일 캐시)으로
+    # 종목코드를 채운다. 관심종목 불러오기로 이미 코드가 있으면 건드리지 않고, 못 찾아도 수동 입력을 막지 않는다.
+    _t7_name_now = (stock_name or "").strip()
+    _t7_code_state = re.sub(r"\D", "", str(st.session_state.get("t7_stock_code") or ""))
+    _t7_prev_auto_code = str(st.session_state.get("t7_auto_code") or "")
+    _t7_prev_auto_name = str(st.session_state.get("t7_auto_name") or "")
+
+    # 종목코드 칸이 비어 있지 않고 자동 입력값과 다르면 사용자가 직접 고친 것으로 간주
+    if _t7_code_state and _t7_code_state != _t7_prev_auto_code:
+        st.session_state["t7_code_manual"] = True
+    elif not _t7_code_state:
+        st.session_state["t7_code_manual"] = False
+    _t7_code_manual = bool(st.session_state.get("t7_code_manual"))
+
+    if _t7_name_now != _t7_prev_auto_name:
+        if not _t7_name_now:
+            # 종목명을 지우면 자동으로 채워 둔 코드도 함께 비운다(직접 입력한 코드는 유지)
+            if _t7_prev_auto_code and _t7_code_state == _t7_prev_auto_code:
+                st.session_state["t7_stock_code"] = ""
+            st.session_state["t7_auto_code"] = ""
+            st.session_state["t7_auto_name"] = ""
+            st.session_state["t7_auto_matched_name"] = ""
+            st.session_state["t7_auto_lookup_failed"] = False
+        elif not _t7_code_manual:
+            _looked_code, _looked_name = search_stock_code(_t7_name_now)
+            _looked_code = re.sub(r"\D", "", _looked_code or "")
+            if _looked_code:
+                st.session_state["t7_stock_code"] = _looked_code
+                st.session_state["t7_auto_code"] = _looked_code
+                st.session_state["t7_auto_name"] = _t7_name_now
+                st.session_state["t7_auto_matched_name"] = str(_looked_name or "")
+                st.session_state["t7_auto_lookup_failed"] = False
+            else:
+                # 못 찾음: 이전 자동 입력값이면 지우고(직접 입력 코드는 유지) 오류 없이 수동 입력 안내
+                if _t7_prev_auto_code and _t7_code_state == _t7_prev_auto_code:
+                    st.session_state["t7_stock_code"] = ""
+                st.session_state["t7_auto_code"] = ""
+                st.session_state["t7_auto_name"] = _t7_name_now
+                st.session_state["t7_auto_matched_name"] = ""
+                st.session_state["t7_auto_lookup_failed"] = True
+        else:
+            # 직접 입력한 코드는 유지하되 같은 종목명으로 다시 조회하지 않도록 기준만 갱신
+            st.session_state["t7_auto_name"] = _t7_name_now
+
     with fc2:
         stock_code = st.text_input("종목코드 (선택)", key="t7_stock_code", placeholder="316140")
     with fc3:
         trade_date = st.date_input("거래일", key="t7_trade_date")
+
+    if _t7_code_manual:
+        st.caption("✏️ 종목코드를 직접 입력했습니다. 종목명을 바꿔도 입력한 코드를 유지합니다.")
+    elif (stock_code or "").strip() and (stock_name or "").strip():
+        _t7_matched = str(st.session_state.get("t7_auto_matched_name") or "").strip()
+        if _t7_matched and _t7_matched != (stock_name or "").strip():
+            st.caption(f"🔎 '{stock_name.strip()}' → `{stock_code}` ({_t7_matched}) 자동 입력됨 · 다른 종목이면 종목코드를 직접 수정하세요.")
+        else:
+            st.caption(f"🔎 '{stock_name.strip()}' → `{stock_code}` 자동 입력됨")
+    elif (stock_name or "").strip():
+        if st.session_state.get("t7_auto_lookup_failed"):
+            st.caption("종목코드를 자동으로 찾지 못했습니다. 종목코드 칸에 직접 입력해 주세요.")
 
     tc1, tc2 = st.columns([1.2, 3.8])
     with tc1:
