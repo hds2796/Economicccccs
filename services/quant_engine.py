@@ -12,7 +12,7 @@ from config import (
     now_kst,
     warn_silent,
 )
-from services import storage
+from services import diagnosis_log, storage
 from services.ai_advisor import (
     build_diagnosis_prompt,
     call_gemini_lite_summary,
@@ -584,6 +584,7 @@ def run_single_portfolio_diagnosis(p_row, eval_horizon, user_k, price_map_watch,
     if report.startswith("최종 실패") or report.startswith("API 호출 대기 시간 초과"):
         return p_id, name, False, report
 
+    diagnosed_at = now_kst().strftime("%Y-%m-%d %H:%M")
     with db_write_lock:
         c.execute(
             "UPDATE portfolio SET report_text=?, tp_s=?, tp_m=?, tp_l=?, bp=?, sl_s=?, sl_m=?, sl_l=?, model_used=?, report_time=?, risk_flags=?, system_confidence=?, reasons_str=? WHERE id=?",
@@ -592,11 +593,23 @@ def run_single_portfolio_diagnosis(p_row, eval_horizon, user_k, price_map_watch,
                 data_dict['tp_s'], data_dict['tp_m'], data_dict['tp_l'],
                 current,
                 data_dict['sl_s'], data_dict['sl_m'], data_dict['sl_l'],
-                MODEL_NAME, now_kst().strftime("%Y-%m-%d %H:%M"),
+                MODEL_NAME, diagnosed_at,
                 data_dict.get('risk_flags', -1), data_dict.get('system_confidence', 0), data_dict.get('reasons_str', ''),
                 p_id
             )
         )
         conn.commit()
+
+    # 매매일지(Tab 7) 자동 반영용: 요약·투자의견·이유를 portfolio에 채우고 진단 이력에 남긴다.
+    try:
+        diagnosis_log.record_diagnosis(
+            user_id="", stock_name=name, ticker=code, report_text=report,
+            tp_m=data_dict.get('tp_m', 0), sl_m=data_dict.get('sl_m', 0),
+            system_confidence=data_dict.get('system_confidence', 0),
+            reasons_str=data_dict.get('reasons_str', ''), model_used=MODEL_NAME,
+            diagnosed_at=diagnosed_at, eval_horizon=eval_horizon, portfolio_id=p_id,
+        )
+    except Exception as exc:
+        warn_silent("진단 스냅샷 저장 실패(관심종목 진단)", exc)
 
     return p_id, name, True, "완료"

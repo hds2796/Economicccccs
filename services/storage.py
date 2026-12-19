@@ -36,6 +36,11 @@ def init_db():
         cursor.execute('''CREATE TABLE IF NOT EXISTS user_settings (user_id TEXT PRIMARY KEY, k_factor REAL)''')
         cursor.execute('''CREATE TABLE IF NOT EXISTS holding_companies (stock_code TEXT PRIMARY KEY, corp_name TEXT, is_financial INTEGER DEFAULT 0)''')
         cursor.execute('''CREATE TABLE IF NOT EXISTS stock_sector_cache (ticker TEXT PRIMARY KEY, industry_name TEXT, is_cyclical INTEGER)''')
+        cursor.execute('''CREATE TABLE IF NOT EXISTS portfolio_diagnosis_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, portfolio_id INTEGER, stock_name TEXT, ticker TEXT,
+            eval_horizon TEXT, ai_opinion TEXT, ai_summary TEXT, ai_reason TEXT, report_text TEXT,
+            tp_m REAL DEFAULT 0.0, sl_m REAL DEFAULT 0.0, system_confidence INTEGER DEFAULT 0,
+            reasons_str TEXT, model_used TEXT, diagnosed_at TEXT)''')
 
         cursor.execute("SELECT count(*) FROM holding_companies")
         if cursor.fetchone()[0] == 0:
@@ -70,7 +75,9 @@ def init_db():
             ("portfolio", "system_confidence", "INTEGER DEFAULT 0"), ("scrapbook", "system_confidence", "INTEGER DEFAULT 0"),
             ("portfolio", "reasons_str", "TEXT"), ("scrapbook", "reasons_str", "TEXT"),
             ("scrapbook", "horizon", "TEXT DEFAULT '중기'"),
-            ("holding_companies", "is_financial", "INTEGER DEFAULT 0")
+            ("holding_companies", "is_financial", "INTEGER DEFAULT 0"),
+            ("portfolio", "ai_summary", "TEXT"), ("portfolio", "ai_opinion", "TEXT"),
+            ("portfolio", "ai_reason", "TEXT"), ("portfolio", "diagnosis_at", "TEXT")
         ]
         for table, col, dtype in columns_to_add:
             try:

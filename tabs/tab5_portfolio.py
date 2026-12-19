@@ -5,7 +5,7 @@ import re
 import streamlit as st
 
 from config import db_write_lock, now_kst, parse_horizon_label
-from services import storage
+from services import diagnosis_log, storage
 from services.ai_advisor import GEMINI_CONCURRENCY_LIMIT
 from services.market_data import fetch_current_prices, generate_report_badges, search_stock_code
 from services.quant_engine import run_single_portfolio_diagnosis
@@ -19,6 +19,8 @@ def render(ctx):
     analyst_universe = ctx.analyst_universe
 
     st.subheader("관심종목 진단 (보유종목 정밀 평가)")
+    if st.session_state.get("t5_add_notice"):
+        st.info(st.session_state.pop("t5_add_notice"))
     eval_horizon = st.radio("진단 관점 (투자기간)", ["단기 (1~3개월)", "중기 (3~6개월)", "장기 (1년 이상)"], horizontal=True)
     st.divider()
 
@@ -49,12 +51,30 @@ def render(ctx):
                 if c.fetchone():
                     st.warning(f"'{target_name}'은(는) 이미 등록된 종목입니다.")
                 else:
+                    new_pid = None
                     with db_write_lock:
                         c.execute(
                             "INSERT INTO portfolio (stock_name, ticker, is_owned, avg_price, quantity, user_id) VALUES (?,?,?,?,?,?)",
                             (target_name, code or '', is_owned_flag, final_avg_p, qty if is_owned_flag else 0, current_user)
                         )
+                        new_pid = c.lastrowid
                         conn.commit()
+                    # 관심종목 등록 시점에 AI 진단 요약을 자동 생성해 저장(매매일지 자동 반영용)
+                    try:
+                        with st.spinner(f"🤖 {target_name} AI 진단 요약 자동 생성 중..."):
+                            _diag, _diag_err = diagnosis_log.generate_live_diagnosis_summary(
+                                current_user, code or "", target_name, k_factor=k_factor,
+                                horizon=eval_horizon, analyst_universe=analyst_universe,
+                                portfolio_id=new_pid, is_owned=is_owned_flag, avg_price=final_avg_p,
+                            )
+                        if _diag and _diag.get("ai_generated", True):
+                            st.session_state["t5_add_notice"] = f"✅ '{target_name}' 관심종목 등록 완료 — AI 진단 요약도 자동 저장했습니다. 매매일지(매수/매도)에 자동으로 반영됩니다."
+                        elif _diag:
+                            st.session_state["t5_add_notice"] = f"✅ '{target_name}' 관심종목 등록 완료 — AI 요약 모델 호출은 실패({_diag_err[:120]})해 퀀트 수치 요약만 저장했습니다."
+                        else:
+                            st.session_state["t5_add_notice"] = f"✅ '{target_name}' 관심종목 등록 완료 — AI 진단 요약 자동 생성은 실패({str(_diag_err)[:120]}). 매매일지에서 다시 시도할 수 있습니다."
+                    except Exception as add_exc:
+                        st.session_state["t5_add_notice"] = f"✅ '{target_name}' 관심종목 등록 완료 — AI 진단 요약 자동 생성 중 오류({add_exc}). 매매일지에서 다시 시도할 수 있습니다."
                     st.rerun()
 
     c.execute("SELECT id, stock_name, is_owned, avg_price, quantity, report_text, tp_s, tp_m, tp_l, bp, sl_s, sl_m, sl_l, model_used, report_time, ticker, risk_flags, system_confidence, reasons_str FROM portfolio WHERE user_id = ?", (current_user,))
