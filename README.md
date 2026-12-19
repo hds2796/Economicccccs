@@ -16,6 +16,7 @@
 | `services/market_data.py` | 네이버 증권·DART·람다(드라이브 JSON) 조회, 퀀트 지표·몬테카를로 계산 |
 | `services/ai_advisor.py` | Gemini 호출(폴백·동시성 제한), 탭별 분석 프롬프트, 응답 파싱 |
 | `services/quant_engine.py` | 종목 1개 정밀 분석(`process_single_ticker`)과 관심종목 진단 오케스트레이션 |
+| `services/diagnosis_log.py` | 관심종목 진단 스냅샷 저장(`portfolio` 요약 컬럼 + `portfolio_diagnosis_history`)과 매매일지(Tab 7)용 AI 진단 요약 자동 반영·즉석 생성 |
 | `tabs/tab1~7` | 탭별 화면. 각 모듈은 `render(ctx)` 하나만 노출 |
 | `pages/backtest_dart.py` | (별도 페이지) 섹터별 PBR 백테스트 |
 
@@ -38,3 +39,11 @@ streamlit run app.py
 ```bash
 python -m py_compile app.py config.py state.py auth.py theme.py services/*.py tabs/*.py pages/backtest_dart.py
 ```
+
+## Tab 7 매매일지 AI 의견 자동 반영
+
+- 관심종목 등록·진단 실행 시 AI 진단 요약(투자의견·한 줄 요약·이유)이 `portfolio` 컬럼과 `portfolio_diagnosis_history`에 저장된다.
+- Tab 7에서 매수/매도 등 매매 구분을 고르면 저장된 관심종목 진단이 `AI 제시 매매 이유`에 자동으로 채워지고,
+  저장된 진단이 없거나 24시간보다 오래됐으면 최신 데이터로 `gemini-helium` 즉석 요약을 생성해 채운다.
+- 저장 버튼을 누를 때 `AI 제시 매매 이유`·`다듬어진 칸`·`괴리·손익 사후 분석`이 비어 있으면 자동으로 채워 노션에 저장한다.
+
